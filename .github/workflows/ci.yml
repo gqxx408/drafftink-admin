@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: admin-ci-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+
+defaults:
+  run:
+    working-directory: drafftink-admin
+
+jobs:
+  rust:
+    name: Rust release verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: 缓存 Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: drafftink-admin -> target
+
+      - name: 格式检查
+        run: cargo fmt --all -- --check
+
+      - name: Clippy（release，零警告）
+        run: cargo clippy --workspace --all-targets --release -- -D warnings
+
+      - name: 测试（release）
+        run: cargo test --workspace --release
+
+      - name: 构建（release）
+        run: cargo build --release
+
+  web:
+    name: Web 控制面板构建
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 设置 Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: drafftink-admin/web/package-lock.json
+
+      - name: 安装依赖
+        run: npm ci --prefix web
+
+      - name: 类型检查 + 构建
+        run: npm run build --prefix web

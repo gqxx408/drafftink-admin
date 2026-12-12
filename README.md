@@ -1,0 +1,86 @@
+# drafftink-admin
+
+校本行政域。按提案 M5 建设：课表（主数据）→ 考勤 → 成绩录入 → 资产，配一个网页控制面板。
+
+> 技术栈：Rust + axum + SQLite（独立库）｜Vue 3 + Vite 网页端｜复用 `@drafftink/ui` 的 `DtScoreGrid`
+>
+> 分层：`admin-ports → admin-domain → admin-core → admin-storage / admin-api`；core 零 FFI、零具体 I/O，时间由 `Clock` 注入。
+>
+> 四道闸门：Tauri/网页入口 → Rust 验短 token（aud=admin）→ RBAC + 数据域 → 存储层 `school_id` 强制过滤，默认拒绝。
+
+## 硬性约束
+
+1. **契约复用**：Actor / Scope / 事件 / 错误载荷来自 `drafftink-contracts`，不自造 wire 结构。
+2. **身份只验签**：同机读 `ID_KEY_DIR` 的 KeyRing，`aud` 固定 `admin`；`drafftink-id` 的 `ID_ALLOWED_AUDIENCES` 必须含 `admin`。
+3. **课表是主数据**：考勤与成绩引用课表；课表变更发 `timetable.changed` 事件，消费端自设终止条件避免循环。
+4. **事件脱敏**：正文只放 ID / 版本 / 日期，成绩分数、评语、学生个人信息一律不进事件。
+5. **L3 敏感**：成绩分数与评语字段加密是后续项，当前版本不进搜索索引与事件正文；发布必须双人复核。
+6. **审计 append-only**：SQLite 触发器拒绝 UPDATE/DELETE；成绩发布与资产核销留痕。
+7. **错误信息**：`E_ADMIN_*` 稳定码只增不改；消息不含密钥、凭据、连接串。
+
+## Crate 结构
+
+| Crate | 职责 |
+|---|---|
+| `admin-ports` | 零 I/O DTO / trait / 稳定错误码 / Clock / EventPublisher |
+| `admin-domain` | 纯规则：RBAC+ABAC `can()`、课表冲突、成绩范围、L3 字段识别 |
+| `admin-core` | 编排：四模块写操作、审计、事件、双人复核；零具体 I/O |
+| `admin-storage` | SQLite 适配器：6 仓储、独立库、所有 SQL 带 `school_id`、审计触发器 |
+| `admin-api` | axum 路由 + 静态网页托管 + Bearer 验签 + 错误码映射 |
+
+## 启动
+
+```bash
+# 需要 drafftink-id 的密钥目录已初始化，且其 ID_ALLOWED_AUDIENCES 含 admin
+export ID_KEY_DIR='../drafftink-id/drafftink-id-keys'
+export ID_ISSUER='drafftink-id'
+export ADMIN_DB_PATH='drafftink-admin.sqlite3'
+export ADMIN_BIND='127.0.0.1:8082'
+cargo run --release -p admin-api
+```
+
+浏览器打开 `http://127.0.0.1:8082/`。网页端不存密码，只把 `aud=admin` 的短 token 存在 localStorage；过期后重新粘贴即可。
+
+开发模式（前端热更新，API 代理到 8082）：
+
+```bash
+cd web && npm install && npm run dev     # http://127.0.0.1:5273
+```
+
+## API
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/health` | 健康检查 |
+| GET | `/.well-known/admin.json` | 发现：issuer / audience / RS256 / modules |
+| GET/POST | `/api/admin/timetable` | 课表列表（按学校/班级）/ 写入（冲突检测 + 发事件） |
+| GET/POST | `/api/admin/attendance` | 考勤列表 / 登记（发 `attendance.marked`） |
+| GET/POST | `/api/admin/grades` | 成绩列表 / 录入（L3，发 `grade.updated`） |
+| POST | `/api/admin/grades/publish` | 成绩发布：提出双人复核 |
+| POST | `/api/admin/reviews/approve` | 复核通过（proposer ≠ approver） |
+| GET/POST | `/api/admin/assets` | 资产列表 / 台账写入 |
+| GET | `/api/admin/audit` | append-only 审计日志 |
+
+## 数据模型
+
+SQLite 独立库，6 个迁移对象：`timetable`（版本 + 唯一班级时段）、`attendance`（学校/班级/学生/日/节次唯一）、`grade`（分数/满分/评语）、`asset`、`audit_log`（触发器禁改删）、`review_approval`。所有查询带 `school_id`。
+
+## 网页控制面板
+
+`web/` 下 Vue 3 + Vite，五个页签：课表 / 考勤 / 成绩 / 资产 / 审计。
+
+- 成绩页直接用 `@drafftink/ui` 的 `DtScoreGrid`，通过 Vite alias 指向共享 UI 源码，不依赖预先打 lib 包。
+- 组件红线不变：UI 只展示，保存动作由页面调 API 完成。
+- 登录用 `aud=admin` 短 token，401 时页面显示错误。
+
+## 验证（全部 release）
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --release -- -D warnings
+cargo test --workspace --release
+cargo build --release
+cd web && npm ci && npm run build
+```
+
+后端 10 个测试：领域规则 5、core 编排 3、ports 1、storage 1、api 1。前端 `vue-tsc + vite build` 通过。

@@ -1,0 +1,31 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Node / Vite（网页控制面板）
+/web/node_modules/
+/web/dist/
+/web/.vite/
+
+# 本地数据库（行政域 SQLite 独立库）
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-wal
+*.db-shm
+
+# 身份密钥环复用 drafftink-id，绝不入库
+drafftink-id-keys/
+*.pk8
+*.pem
+*.key
+
+# 环境变量
+.env
+.env.*
+!.env.example
+
+# 日志与系统文件
+*.log
+.DS_Store
+Thumbs.db

@@ -1,0 +1,13 @@
+[package]
+name = "admin-ports"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "行政域零 I/O 端口层：DTO、trait 与稳定错误码"
+
+[dependencies]
+drafftink-contracts.workspace = true
+serde.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+async-trait.workspace = true

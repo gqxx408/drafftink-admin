@@ -1,0 +1,57 @@
+# 校本行政域（admin）workspace
+#
+# 分层红线（对齐提案 §9.1 / M5）：
+#   admin-ports    零 I/O 的 trait + DTO，复用 drafftink-contracts
+#   admin-domain   纯规则：课表冲突、考勤状态机、成绩校验、资产归属
+#   admin-core     业务编排，依赖 ports，零 FFI / 零具体 adapter
+#   admin-storage  SQLite 适配器（独立库，所有 SQL 强制 school_id）
+#   admin-api      axum 路由 + 静态网页面板，身份验签与错误码映射（唯一组装层）
+#
+# 建设顺序：课表（主数据）→ 考勤 → 成绩录入 → 资产。
+# 验证规范：全部 release —— cargo build --release / cargo clippy --workspace
+# --all-targets --release -- -D warnings / cargo test --workspace --release。
+
+[workspace]
+resolver = "2"
+members = [
+  "crates/admin-ports",
+  "crates/admin-domain",
+  "crates/admin-core",
+  "crates/admin-storage",
+  "crates/admin-api",
+]
+default-members = ["crates/admin-api"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.90"
+license = "AGPL-3.0-only"
+
+[workspace.dependencies]
+admin-ports = { path = "crates/admin-ports" }
+admin-domain = { path = "crates/admin-domain" }
+admin-core = { path = "crates/admin-core" }
+admin-storage = { path = "crates/admin-storage" }
+admin-api = { path = "crates/admin-api" }
+drafftink-contracts = { path = "../drafftink-contracts" }
+drafftink-id = { path = "../drafftink-id" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+chrono = { version = "0.4", features = ["serde", "clock"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+async-trait = "0.1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time", "sync"] }
+axum = "0.8"
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["fs"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

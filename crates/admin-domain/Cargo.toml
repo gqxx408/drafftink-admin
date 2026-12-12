@@ -1,0 +1,10 @@
+[package]
+name = "admin-domain"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "行政域纯规则：课表冲突、考勤状态、成绩校验、资产归属、权限矩阵"
+
+[dependencies]
+admin-ports.workspace = true
+drafftink-contracts.workspace = true

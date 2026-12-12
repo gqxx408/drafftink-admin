@@ -1,0 +1,18 @@
+[package]
+name = "admin-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "行政域业务编排：课表、考勤、成绩、资产"
+
+[dependencies]
+admin-ports.workspace = true
+admin-domain.workspace = true
+drafftink-contracts.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+admin-storage.workspace = true

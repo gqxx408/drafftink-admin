@@ -1,0 +1,16 @@
+[package]
+name = "admin-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "行政域 SQLite 适配器：独立库，所有 SQL 强制 school_id"
+
+[dependencies]
+admin-ports.workspace = true
+drafftink-contracts.workspace = true
+rusqlite.workspace = true
+chrono.workspace = true
+serde_json.workspace = true
+async-trait.workspace = true
+tracing.workspace = true
+uuid.workspace = true
