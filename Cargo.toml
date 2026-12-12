@@ -26,7 +26,7 @@ default-members = ["crates/admin-api"]
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.90"
-license = "AGPL-3.0-only"
+license = "Apache-2.0"
 
 [workspace.dependencies]
 admin-ports = { path = "crates/admin-ports" }
