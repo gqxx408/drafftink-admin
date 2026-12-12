@@ -14,10 +14,6 @@ concurrency:
   group: admin-ci-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
 
-defaults:
-  run:
-    working-directory: drafftink-admin
-
 jobs:
   rust:
     name: Rust release verify
