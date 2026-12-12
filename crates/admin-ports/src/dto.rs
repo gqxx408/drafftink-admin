@@ -152,3 +152,18 @@ pub struct ReviewApproval {
     pub state: String,
     pub created_at: DateTime<Utc>,
 }
+
+/// 事件 outbox 条目。append-only：只追加，投递后仅更新 delivered_at。
+/// payload_json 是 EventEnvelope 的 serde_json 表示，消费方按契约反序列化。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OutboxEntry {
+    pub event_id: String,
+    pub school_id: String,
+    pub topic: String,
+    pub schema_version: u32,
+    pub occurred_at: DateTime<Utc>,
+    pub actor_id: String,
+    pub payload_json: String,
+    pub delivered_at: Option<DateTime<Utc>>,
+}

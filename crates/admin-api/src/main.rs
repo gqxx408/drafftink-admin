@@ -5,23 +5,11 @@
 use std::sync::Arc;
 
 use admin_api::{router, AppState, Config};
-use admin_core::AdminService;
-use admin_ports::{AdminError, EventPublisher, SystemClock};
+use admin_core::{AdminService, OutboxEventPublisher};
+use admin_ports::SystemClock;
 use admin_storage::SqliteStore;
-use drafftink_contracts::EventEnvelope;
 use drafftink_id::{KeyRing, TokenService};
 use tracing_subscriber::EnvFilter;
-
-/// 简单事件转发器：MVP 只记录 topic，不接外部总线。
-struct LoggingEvents;
-
-#[async_trait::async_trait]
-impl EventPublisher for LoggingEvents {
-    async fn publish(&self, event: EventEnvelope) -> Result<(), AdminError> {
-        tracing::info!(topic = event.topic(), event_id = %event.event_id, "admin event");
-        Ok(())
-    }
-}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -39,11 +27,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         3600,
         vec![config.audience.clone()],
     ));
-    let service = Arc::new(AdminService::new(
-        store,
-        Arc::new(LoggingEvents),
-        Arc::new(SystemClock),
+    let clock: Arc<SystemClock> = Arc::new(SystemClock);
+    let events = Arc::new(OutboxEventPublisher::new(
+        Arc::clone(&store) as Arc<dyn admin_ports::AdminStore>
     ));
+    let service = Arc::new(AdminService::new(store, events, clock));
     let state = AppState::new(service, tokens, config.audience.clone());
 
     let listener = tokio::net::TcpListener::bind(&config.bind).await?;

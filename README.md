@@ -60,10 +60,18 @@ cd web && npm install && npm run dev     # http://127.0.0.1:5273
 | POST | `/api/admin/reviews/approve` | 复核通过（proposer ≠ approver） |
 | GET/POST | `/api/admin/assets` | 资产列表 / 台账写入 |
 | GET | `/api/admin/audit` | append-only 审计日志 |
+| GET | `/api/admin/outbox?limit=100` | 拉取本校待投递事件（消费方按 `event_id` 幂等处理） |
+| POST | `/api/admin/outbox/deliver` | 标记事件已投递（`{"eventId":"..."}`） |
+
+## 事件 outbox（生产端）
+
+课表 / 考勤 / 成绩写入时，`OutboxEventPublisher` 把契约 `EventEnvelope` 序列化后落 `event_outbox` 表——进程重启不丢。消费方通过 `GET /api/admin/outbox` 拉取本校待投递事件，处理后用 `POST /api/admin/outbox/deliver` 确认；同一 `event_id` 重复追加不会产生第二条（幂等）。查询与确认都强制 `school_id` 过滤，跨校返回 `E_ADMIN_NOT_FOUND`。
+
+事件正文只有 ID / 版本 / 日期，不含成绩分数、评语、学生个人信息。消费端尚未接入（当前只完成生产端）——跨产品订阅将在后续版本实现。
 
 ## 数据模型
 
-SQLite 独立库，6 个迁移对象：`timetable`（版本 + 唯一班级时段）、`attendance`（学校/班级/学生/日/节次唯一）、`grade`（分数/满分/评语）、`asset`、`audit_log`（触发器禁改删）、`review_approval`。所有查询带 `school_id`。
+SQLite 独立库，7 个迁移对象：`timetable`（版本 + 唯一班级时段）、`attendance`（学校/班级/学生/日/节次唯一）、`grade`（分数/满分/评语）、`asset`、`audit_log`（触发器禁改删）、`review_approval`、`event_outbox`（幂等键 `event_id`、`delivered_at` 标记投递）。所有查询带 `school_id`。
 
 ## 网页控制面板
 

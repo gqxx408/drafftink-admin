@@ -5,7 +5,7 @@ use async_trait::async_trait;
 
 use crate::{
     AdminResult, AssetRecord, AttendanceQuery, AttendanceRecord, AuditEntry, GradeQuery,
-    GradeRecord, ReviewApproval, TimetableEntry, TimetableQuery,
+    GradeRecord, OutboxEntry, ReviewApproval, TimetableEntry, TimetableQuery,
 };
 
 #[async_trait]
@@ -54,6 +54,24 @@ pub trait ReviewRepo: Send + Sync {
         -> AdminResult<Option<ReviewApproval>>;
 }
 
+/// 事件 outbox 仓储。append 幂等（按 event_id 去重），投递只更新 delivered_at。
+#[async_trait]
+pub trait OutboxRepo: Send + Sync {
+    /// 追加事件；同 event_id 已存在时不覆盖、返回 false（幂等）。
+    async fn append(&self, entry: &OutboxEntry) -> AdminResult<bool>;
+    /// 列出待投递事件（按 occurred_at 升序）；school_id 强制过滤。
+    async fn list_pending(&self, school_id: &str, limit: usize) -> AdminResult<Vec<OutboxEntry>>;
+    /// 按 event_id 取单条；school_id 强制过滤。
+    async fn get(&self, school_id: &str, event_id: &str) -> AdminResult<Option<OutboxEntry>>;
+    /// 标记已投递；school_id 不匹配返回 NotFound。
+    async fn mark_delivered(
+        &self,
+        school_id: &str,
+        event_id: &str,
+        delivered_at: chrono::DateTime<chrono::Utc>,
+    ) -> AdminResult<()>;
+}
+
 /// 行政域存储聚合。组装层提供唯一实现，core 通过它访问全部仓储。
 pub trait AdminStore: Send + Sync {
     fn timetables(&self) -> &dyn TimetableRepo;
@@ -62,4 +80,5 @@ pub trait AdminStore: Send + Sync {
     fn assets(&self) -> &dyn AssetRepo;
     fn audit(&self) -> &dyn AuditRepo;
     fn reviews(&self) -> &dyn ReviewRepo;
+    fn outbox(&self) -> &dyn OutboxRepo;
 }

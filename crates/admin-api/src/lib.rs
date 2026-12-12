@@ -7,7 +7,8 @@ use std::sync::Arc;
 use admin_core::AdminService;
 use admin_ports::{
     AdminError, AdminResult, AssetRecord, AttendanceQuery, AttendanceRecord, AttendanceStatus,
-    AuditEntry, GradeQuery, GradeRecord, ReviewApproval, TimetableEntry, TimetableQuery,
+    AuditEntry, GradeQuery, GradeRecord, OutboxEntry, ReviewApproval, TimetableEntry,
+    TimetableQuery,
 };
 use axum::{
     extract::{Query, State},
@@ -257,6 +258,45 @@ async fn audit_log(
     Ok(Json(state.service.audit_log(&actor).await?))
 }
 
+// ---- 事件 outbox（消费方按 event_id 幂等拉取）----
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OutboxQuery {
+    /// 单次拉取上限，默认 100，最大 1000。
+    limit: Option<usize>,
+}
+
+async fn list_outbox(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<OutboxQuery>,
+) -> ApiResult<Json<Vec<OutboxEntry>>> {
+    let actor = actor(&headers, &state)?;
+    let limit = query.limit.unwrap_or(100).clamp(1, 1000);
+    Ok(Json(state.service.pending_outbox(&actor, limit).await?))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeliverRequest {
+    event_id: String,
+}
+
+async fn mark_delivered(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<DeliverRequest>,
+) -> ApiResult<Json<OutboxEntry>> {
+    let actor = actor(&headers, &state)?;
+    Ok(Json(
+        state
+            .service
+            .mark_outbox_delivered(&actor, &req.event_id)
+            .await?,
+    ))
+}
+
 /// 构造路由。静态网页挂载在 `/`，API 在 `/api/admin/*`。
 pub fn router(state: AppState) -> Router {
     Router::new()
@@ -275,6 +315,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/admin/reviews/approve", post(approve_review))
         .route("/api/admin/assets", get(list_assets).post(put_asset))
         .route("/api/admin/audit", get(audit_log))
+        .route("/api/admin/outbox", get(list_outbox))
+        .route("/api/admin/outbox/deliver", post(mark_delivered))
         .fallback_service(tower_http::services::ServeDir::new(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../web/dist"

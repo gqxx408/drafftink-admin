@@ -7,7 +7,8 @@ use admin_ports::AdminResult;
 use rusqlite::Connection;
 
 use crate::repos::{
-    AssetsSqlite, AttendanceSqlite, AuditSqlite, GradesSqlite, ReviewsSqlite, TimetablesSqlite,
+    AssetsSqlite, AttendanceSqlite, AuditSqlite, GradesSqlite, OutboxSqlite, ReviewsSqlite,
+    TimetablesSqlite,
 };
 
 mod repos;
@@ -23,12 +24,15 @@ pub struct SqliteStore {
     assets: AssetsSqlite,
     audit: AuditSqlite,
     reviews: ReviewsSqlite,
+    outbox: OutboxSqlite,
 }
 
 impl SqliteStore {
     pub fn open(path: impl AsRef<std::path::Path>) -> AdminResult<Self> {
         let conn = Connection::open(path).map_err(|_| admin_ports::AdminError::Storage)?;
         conn.execute_batch(include_str!("../migrations/0001_init.sql"))
+            .map_err(|_| admin_ports::AdminError::Storage)?;
+        conn.execute_batch(include_str!("../migrations/0002_outbox.sql"))
             .map_err(|_| admin_ports::AdminError::Storage)?;
         let conn: SharedConn = Arc::new(Mutex::new(conn));
         Ok(Self {
@@ -48,6 +52,9 @@ impl SqliteStore {
                 conn: Arc::clone(&conn),
             },
             reviews: ReviewsSqlite {
+                conn: Arc::clone(&conn),
+            },
+            outbox: OutboxSqlite {
                 conn: Arc::clone(&conn),
             },
             #[cfg(test)]
@@ -74,6 +81,9 @@ impl admin_ports::AdminStore for SqliteStore {
     }
     fn reviews(&self) -> &dyn admin_ports::ReviewRepo {
         &self.reviews
+    }
+    fn outbox(&self) -> &dyn admin_ports::OutboxRepo {
+        &self.outbox
     }
 }
 

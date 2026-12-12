@@ -420,3 +420,116 @@ impl ReviewRepo for ReviewsSqlite {
         .map_err(|_| storage_err())
     }
 }
+
+pub(crate) struct OutboxSqlite {
+    pub(crate) conn: SharedConn,
+}
+
+#[async_trait]
+impl admin_ports::OutboxRepo for OutboxSqlite {
+    async fn append(&self, entry: &admin_ports::OutboxEntry) -> AdminResult<bool> {
+        let conn = self.conn.lock().map_err(|_| storage_err())?;
+        let changed = conn
+            .execute(
+                "INSERT OR IGNORE INTO event_outbox(
+                    event_id,school_id,topic,schema_version,occurred_at,actor_id,payload_json,delivered_at,created_at
+                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![
+                    entry.event_id,
+                    entry.school_id,
+                    entry.topic,
+                    entry.schema_version,
+                    entry.occurred_at.to_rfc3339(),
+                    entry.actor_id,
+                    entry.payload_json,
+                    entry.delivered_at.map(|d| d.to_rfc3339()),
+                    chrono::Utc::now().to_rfc3339(),
+                ],
+            )
+            .map_err(|_| storage_err())?;
+        Ok(changed > 0)
+    }
+
+    async fn list_pending(
+        &self,
+        school_id: &str,
+        limit: usize,
+    ) -> AdminResult<Vec<admin_ports::OutboxEntry>> {
+        let conn = self.conn.lock().map_err(|_| storage_err())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT event_id,school_id,topic,schema_version,occurred_at,actor_id,payload_json,delivered_at
+                 FROM event_outbox WHERE school_id=?1 AND delivered_at IS NULL
+                 ORDER BY occurred_at ASC LIMIT ?2",
+            )
+            .map_err(|_| storage_err())?;
+        let mapped = stmt
+            .query_map(params![school_id, limit as i64], |r| {
+                let occurred: String = r.get(4)?;
+                let delivered: Option<String> = r.get(7)?;
+                Ok(admin_ports::OutboxEntry {
+                    event_id: r.get(0)?,
+                    school_id: r.get(1)?,
+                    topic: r.get(2)?,
+                    schema_version: r.get(3)?,
+                    occurred_at: crate::parse_ts(&occurred).ok_or(rusqlite::Error::InvalidQuery)?,
+                    actor_id: r.get(5)?,
+                    payload_json: r.get(6)?,
+                    delivered_at: delivered.as_deref().and_then(crate::parse_ts),
+                })
+            })
+            .map_err(|_| storage_err())?;
+        mapped
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| storage_err())
+    }
+
+    async fn get(
+        &self,
+        school_id: &str,
+        event_id: &str,
+    ) -> AdminResult<Option<admin_ports::OutboxEntry>> {
+        let conn = self.conn.lock().map_err(|_| storage_err())?;
+        conn.query_row(
+            "SELECT event_id,school_id,topic,schema_version,occurred_at,actor_id,payload_json,delivered_at
+             FROM event_outbox WHERE school_id=?1 AND event_id=?2",
+            params![school_id, event_id],
+            |r| {
+                let occurred: String = r.get(4)?;
+                let delivered: Option<String> = r.get(7)?;
+                Ok(admin_ports::OutboxEntry {
+                    event_id: r.get(0)?,
+                    school_id: r.get(1)?,
+                    topic: r.get(2)?,
+                    schema_version: r.get(3)?,
+                    occurred_at: crate::parse_ts(&occurred)
+                        .ok_or(rusqlite::Error::InvalidQuery)?,
+                    actor_id: r.get(5)?,
+                    payload_json: r.get(6)?,
+                    delivered_at: delivered.as_deref().and_then(crate::parse_ts),
+                })
+            },
+        )
+        .optional()
+        .map_err(|_| storage_err())
+    }
+
+    async fn mark_delivered(
+        &self,
+        school_id: &str,
+        event_id: &str,
+        delivered_at: chrono::DateTime<chrono::Utc>,
+    ) -> AdminResult<()> {
+        let conn = self.conn.lock().map_err(|_| storage_err())?;
+        let changed = conn
+            .execute(
+                "UPDATE event_outbox SET delivered_at=?1 WHERE school_id=?2 AND event_id=?3 AND delivered_at IS NULL",
+                params![delivered_at.to_rfc3339(), school_id, event_id],
+            )
+            .map_err(|_| storage_err())?;
+        if changed == 0 {
+            return Err(AdminError::NotFound);
+        }
+        Ok(())
+    }
+}

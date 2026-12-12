@@ -347,6 +347,78 @@ impl AdminService {
         }
         self.store.audit().list(&actor.scope.school_id, None).await
     }
+
+    // ---- 事件 outbox（供消费方按 event_id 幂等拉取）----
+
+    /// 列出本校待投递事件；仅校级管理/审计角色可拉取。
+    pub async fn pending_outbox(
+        &self,
+        actor: &Actor,
+        limit: usize,
+    ) -> AdminResult<Vec<admin_ports::OutboxEntry>> {
+        if !can(actor, Action::AuditRead, &actor.scope.school_id, None, None) {
+            return Err(AdminError::Forbidden);
+        }
+        self.store
+            .outbox()
+            .list_pending(&actor.scope.school_id, limit)
+            .await
+    }
+
+    /// 标记本校事件已投递；school_id 不匹配返回 NotFound。
+    pub async fn mark_outbox_delivered(
+        &self,
+        actor: &Actor,
+        event_id: &str,
+    ) -> AdminResult<admin_ports::OutboxEntry> {
+        if !can(actor, Action::AuditRead, &actor.scope.school_id, None, None) {
+            return Err(AdminError::Forbidden);
+        }
+        let school_id = &actor.scope.school_id;
+        let entry = self
+            .store
+            .outbox()
+            .get(school_id, event_id)
+            .await?
+            .ok_or(AdminError::NotFound)?;
+        self.store
+            .outbox()
+            .mark_delivered(school_id, event_id, self.clock.now())
+            .await?;
+        Ok(entry)
+    }
+}
+
+/// 生产用事件发布器：把契约事件序列化后写入 outbox，进程重启不丢。
+/// 按 event_id 幂等：重复投递（如 outbox 重放）不会产生重复条目。
+pub struct OutboxEventPublisher {
+    store: Arc<dyn AdminStore>,
+}
+
+impl OutboxEventPublisher {
+    pub fn new(store: Arc<dyn AdminStore>) -> Self {
+        Self { store }
+    }
+}
+
+#[async_trait::async_trait]
+impl EventPublisher for OutboxEventPublisher {
+    async fn publish(&self, event: EventEnvelope) -> AdminResult<()> {
+        event.validate().map_err(|_| AdminError::InvalidArgument)?;
+        let payload_json = serde_json::to_string(&event).map_err(|_| AdminError::Internal)?;
+        let entry = admin_ports::OutboxEntry {
+            event_id: event.event_id.clone(),
+            school_id: event.payload.school_id().to_owned(),
+            topic: event.topic().to_owned(),
+            schema_version: event.schema_version,
+            occurred_at: event.occurred_at,
+            actor_id: event.actor.id.clone(),
+            payload_json,
+            delivered_at: None,
+        };
+        let _ = self.store.outbox().append(&entry).await?;
+        Ok(())
+    }
 }
 
 /// 测试用事件发布器：记录事件数，不落库。
@@ -447,5 +519,108 @@ mod tests {
             Some(AttendanceStatus::Late)
         );
         assert_eq!(AttendanceStatus::Absent.as_str(), "absent");
+    }
+
+    #[tokio::test]
+    async fn outbox_persists_events_and_is_idempotent() {
+        let store: Arc<dyn AdminStore> =
+            Arc::new(admin_storage::SqliteStore::open(":memory:").unwrap());
+        let clock = fixed_clock();
+        let events = Arc::new(OutboxEventPublisher::new(Arc::clone(&store)));
+        let admin = Actor::new(
+            "admin-1",
+            ActorRole::SchoolAdmin,
+            drafftink_contracts::Scope::new("school-1"),
+        );
+        let svc = AdminService::new(Arc::clone(&store), events, clock);
+
+        let entry = TimetableEntry {
+            entry_id: String::new(),
+            school_id: "school-1".into(),
+            class_id: "class-1".into(),
+            subject_id: "math".into(),
+            teacher_id: "teacher-1".into(),
+            weekday: 1,
+            period_index: 1,
+            room: None,
+            version: 0,
+        };
+        let saved = svc.put_timetable(&admin, entry).await.unwrap();
+        assert_eq!(saved.version, 1);
+
+        let pending = svc.pending_outbox(&admin, 100).await.unwrap();
+        assert_eq!(pending.len(), 1, "课表写入应落一条 outbox");
+        assert_eq!(pending[0].topic, "timetable.changed");
+        assert_eq!(pending[0].school_id, "school-1");
+        let parsed: EventEnvelope = serde_json::from_str(&pending[0].payload_json).unwrap();
+        assert!(parsed.validate().is_ok());
+        assert_eq!(parsed.event_id, pending[0].event_id);
+
+        // 幂等：同一 event_id 重复 append 不产生第二条。
+        let ev = admin_ports::OutboxEntry {
+            event_id: pending[0].event_id.clone(),
+            school_id: "school-1".into(),
+            topic: pending[0].topic.clone(),
+            schema_version: pending[0].schema_version,
+            occurred_at: pending[0].occurred_at,
+            actor_id: pending[0].actor_id.clone(),
+            payload_json: pending[0].payload_json.clone(),
+            delivered_at: None,
+        };
+        assert!(!store.outbox().append(&ev).await.unwrap());
+        assert_eq!(svc.pending_outbox(&admin, 100).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn outbox_mark_delivered_and_school_isolation() {
+        let store: Arc<dyn AdminStore> =
+            Arc::new(admin_storage::SqliteStore::open(":memory:").unwrap());
+        let clock = fixed_clock();
+        let events = Arc::new(OutboxEventPublisher::new(Arc::clone(&store)));
+        let svc = AdminService::new(Arc::clone(&store), events, clock);
+        let admin1 = Actor::new(
+            "admin-1",
+            ActorRole::SchoolAdmin,
+            drafftink_contracts::Scope::new("school-1"),
+        );
+        let admin2 = Actor::new(
+            "admin-2",
+            ActorRole::SchoolAdmin,
+            drafftink_contracts::Scope::new("school-2"),
+        );
+
+        // 直接 append 两条不同学校的事件
+        for school in ["school-1", "school-2"] {
+            let ev = admin_ports::OutboxEntry {
+                event_id: format!("evt-{school}"),
+                school_id: school.into(),
+                topic: "grade.updated".into(),
+                schema_version: 1,
+                occurred_at: Utc::now(),
+                actor_id: "teacher-1".into(),
+                payload_json: "{}".into(),
+                delivered_at: None,
+            };
+            assert!(store.outbox().append(&ev).await.unwrap());
+        }
+
+        // 跨校隔离：school-1 只能看到自己的事件
+        let p1 = svc.pending_outbox(&admin1, 100).await.unwrap();
+        assert_eq!(p1.len(), 1);
+        assert_eq!(p1[0].school_id, "school-1");
+
+        // 跨校标记失败
+        assert_eq!(
+            svc.mark_outbox_delivered(&admin2, "evt-school-1").await,
+            Err(AdminError::NotFound)
+        );
+
+        // 本校标记成功，之后不再出现在 pending
+        let marked = svc
+            .mark_outbox_delivered(&admin1, "evt-school-1")
+            .await
+            .unwrap();
+        assert_eq!(marked.event_id, "evt-school-1");
+        assert!(svc.pending_outbox(&admin1, 100).await.unwrap().is_empty());
     }
 }
