@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { DtScoreGrid, type ScoreCell } from '@drafftink/ui'
+import DtScoreGrid, { type ScoreCell } from '../components/DtScoreGrid.vue'
 import { api, type GradeRecord, type ReviewApproval } from '../api'
 
 const schoolId = ref('school-1')
@@ -114,7 +114,7 @@ async function addGrade() {
       <button type="button" @click="load">加载</button>
     </div>
     <p v-if="error" class="error">{{ error }}</p>
-    <p class="hint">成绩网格来自 @drafftink/ui（DtScoreGrid），组件只做展示，保存由本页调用 API 完成。</p>
+    <p class="hint">成绩网格组件只做展示，保存由本页调用 API 完成。</p>
     <DtScoreGrid :rows="rows" :columns="columns" :cells="cells" @update:cell="onCell" />
     <div class="bar">
       <label>学生 ID <input v-model="draft.studentId" /></label>

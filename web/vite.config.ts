@@ -1,15 +1,9 @@
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
-import { fileURLToPath, URL } from 'node:url'
 
+// 独立仓库：UI 组件（DtScoreGrid）已自包含在 src/components/，不依赖外部包或父仓库路径。
 export default defineConfig({
   plugins: [vue()],
-  resolve: {
-    alias: {
-      // 直接引用共享 UI 源码，避免先构建 lib 包；组件库红线不因此改变。
-      '@drafftink/ui': fileURLToPath(new URL('../../packages/drafftink-ui/src', import.meta.url)),
-    },
-  },
   build: {
     outDir: 'dist',
   },
