@@ -50,7 +50,7 @@ impl AdminService {
             occurred_at: self.clock.now(),
             actor: actor.clone(),
             payload,
-        }
+            causes: vec![],}
     }
 
     // ---- 课表（主数据）----
