@@ -4,12 +4,13 @@
 
 use std::sync::Arc;
 
-use admin_core::AdminService;
+use admin_core::{AdminService, OutboxEventPublisher};
 use admin_ports::{
     AdminError, AdminResult, AssetRecord, AttendanceQuery, AttendanceRecord, AttendanceStatus,
-    AuditEntry, GradeQuery, GradeRecord, OutboxEntry, ReviewApproval, TimetableEntry,
+    AuditEntry, GradeQuery, GradeRecord, OutboxEntry, ReviewApproval, SystemClock, TimetableEntry,
     TimetableQuery,
 };
+use admin_storage::SqliteStore;
 use axum::{
     extract::{Query, State},
     http::{header, HeaderMap, StatusCode},
@@ -18,7 +19,7 @@ use axum::{
     Router,
 };
 use drafftink_contracts::Actor;
-use drafftink_id::TokenService;
+use drafftink_id::{KeyRing, TokenService};
 use serde::Deserialize;
 
 pub mod config;
@@ -298,9 +299,50 @@ async fn mark_delivered(
 }
 
 /// 构造路由。静态网页挂载在 `/`，API 在 `/api/admin/*`。
+/// 网关聚合用：不注册 `/health` / 静态 fallback，由网关统一提供。
+pub fn build_router_for_gateway(config: &Config) -> Result<Router, String> {
+    build_router_inner(config, false)
+}
+
+/// 按配置组装行政模块 Router。独立二进制与网关共用，避免两处组装漂移。
+pub fn build_router(config: &Config) -> Result<Router, String> {
+    build_router_inner(config, true)
+}
+
+fn build_router_inner(config: &Config, standalone: bool) -> Result<Router, String> {
+    let store = Arc::new(SqliteStore::open(&config.db_path).map_err(|e| e.to_string())?);
+    let keys = Arc::new(KeyRing::open(&config.key_dir).map_err(|e| e.to_string())?);
+    let tokens = Arc::new(TokenService::new(
+        keys,
+        config.issuer.clone(),
+        900,
+        3600,
+        vec![config.audience.clone()],
+    ));
+    let clock: Arc<SystemClock> = Arc::new(SystemClock);
+    let events = Arc::new(OutboxEventPublisher::new(
+        Arc::clone(&store) as Arc<dyn admin_ports::AdminStore>
+    ));
+    let service = Arc::new(AdminService::new(store, events, clock));
+    let state = AppState::new(service, tokens, config.audience.clone());
+    Ok(if standalone {
+        router(state)
+    } else {
+        router_no_health(state)
+    })
+}
+
+/// 网关聚合用：不注册 `/health`、不挂静态目录 fallback（避免吞掉其它模块路由）。
+pub fn router_no_health(state: AppState) -> Router {
+    router_inner(state, false)
+}
+
 pub fn router(state: AppState) -> Router {
-    Router::new()
-        .route("/health", get(health))
+    router_inner(state, true)
+}
+
+fn router_inner(state: AppState, include_health_and_static: bool) -> Router {
+    let mut r = Router::new()
         .route("/.well-known/admin.json", get(discovery))
         .route(
             "/api/admin/timetable",
@@ -316,12 +358,16 @@ pub fn router(state: AppState) -> Router {
         .route("/api/admin/assets", get(list_assets).post(put_asset))
         .route("/api/admin/audit", get(audit_log))
         .route("/api/admin/outbox", get(list_outbox))
-        .route("/api/admin/outbox/deliver", post(mark_delivered))
-        .fallback_service(tower_http::services::ServeDir::new(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../web/dist"
-        )))
-        .with_state(state)
+        .route("/api/admin/outbox/deliver", post(mark_delivered));
+    if include_health_and_static {
+        r = r
+            .route("/health", get(health))
+            .fallback_service(tower_http::services::ServeDir::new(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../web/dist"
+            )));
+    }
+    r.with_state(state)
 }
 
 #[cfg(test)]
