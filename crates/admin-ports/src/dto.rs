@@ -137,6 +137,10 @@ pub struct AuditEntry {
     pub action: String,
     pub target_id: String,
     pub occurred_at: DateTime<Utc>,
+    /// 变更前记录快照（JSON）；None 表示新建或无法取得旧值。
+    pub before_json: Option<String>,
+    /// 变更后记录快照（JSON）；None 表示删除类操作。
+    pub after_json: Option<String>,
 }
 
 /// 双人复核：成绩发布与资产核销必须两人。

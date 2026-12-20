@@ -100,6 +100,8 @@ export interface AuditEntry {
   action: string
   targetId: string
   occurredAt: string
+  beforeJson: string | null
+  afterJson: string | null
 }
 
 export interface ReviewApproval {

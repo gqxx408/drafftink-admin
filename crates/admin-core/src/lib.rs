@@ -10,6 +10,7 @@ use admin_ports::{
 };
 use chrono::{TimeZone, Utc};
 use drafftink_contracts::{Actor, EventEnvelope, EventPayload, SCHEMA_VERSION};
+use serde::Serialize;
 use uuid::Uuid;
 
 pub struct AdminService {
@@ -31,7 +32,18 @@ impl AdminService {
         }
     }
 
-    async fn audit(&self, actor: &Actor, action: &str, target_id: &str) -> AdminResult<()> {
+    /// 写审计。before/after 为变更前后的记录快照（JSON），用于回答"改成了什么"。
+    /// 快照序列化失败不阻断业务：审计元数据必须落，明细缺失也比丢审计好。
+    async fn audit(
+        &self,
+        actor: &Actor,
+        action: &str,
+        target_id: &str,
+        before: Option<&impl Serialize>,
+        after: Option<&impl Serialize>,
+    ) -> AdminResult<()> {
+        let before_json = before.and_then(|v| serde_json::to_string(v).ok());
+        let after_json = after.and_then(|v| serde_json::to_string(v).ok());
         let entry = AuditEntry {
             audit_id: Uuid::new_v4().to_string(),
             school_id: actor.scope.school_id.clone(),
@@ -39,6 +51,8 @@ impl AdminService {
             action: action.to_owned(),
             target_id: target_id.to_owned(),
             occurred_at: self.clock.now(),
+            before_json,
+            after_json,
         };
         self.store.audit().append(&entry).await
     }
@@ -103,8 +117,19 @@ impl AdminService {
         if entry.entry_id.is_empty() {
             entry.entry_id = Uuid::new_v4().to_string();
         }
+        let before = existing
+            .iter()
+            .find(|e| e.entry_id == entry.entry_id)
+            .cloned();
         self.store.timetables().put(&entry).await?;
-        self.audit(actor, "timetable.put", &entry.entry_id).await?;
+        self.audit(
+            actor,
+            "timetable.put",
+            &entry.entry_id,
+            before.as_ref(),
+            Some(&entry),
+        )
+        .await?;
 
         let envelope = self.event(
             actor,
@@ -151,11 +176,22 @@ impl AdminService {
         if record.record_id.is_empty() {
             record.record_id = Uuid::new_v4().to_string();
         }
+        let before = self
+            .store
+            .attendance()
+            .get(&record.school_id, &record.record_id)
+            .await?;
         record.marked_by = actor.id.clone();
         record.marked_at = self.clock.now();
         self.store.attendance().put(&record).await?;
-        self.audit(actor, "attendance.mark", &record.record_id)
-            .await?;
+        self.audit(
+            actor,
+            "attendance.mark",
+            &record.record_id,
+            before.as_ref(),
+            Some(&record),
+        )
+        .await?;
         let envelope = self.event(
             actor,
             EventPayload::AttendanceMarked {
@@ -211,10 +247,22 @@ impl AdminService {
         if record.record_id.is_empty() {
             record.record_id = Uuid::new_v4().to_string();
         }
+        let before = self
+            .store
+            .grades()
+            .get(&record.school_id, &record.record_id)
+            .await?;
         record.entered_by = actor.id.clone();
         record.entered_at = self.clock.now();
         self.store.grades().put(&record).await?;
-        self.audit(actor, "grade.enter", &record.record_id).await?;
+        self.audit(
+            actor,
+            "grade.enter",
+            &record.record_id,
+            before.as_ref(),
+            Some(&record),
+        )
+        .await?;
         // L3 成绩明细不进事件正文：事件只带稳定引用 ID。
         let envelope = self.event(
             actor,
@@ -276,8 +324,14 @@ impl AdminService {
             created_at: self.clock.now(),
         };
         self.store.reviews().propose(&review).await?;
-        self.audit(actor, "grade.publish.propose", record_id)
-            .await?;
+        self.audit(
+            actor,
+            "grade.publish.propose",
+            record_id,
+            None::<&ReviewApproval>,
+            Some(&review),
+        )
+        .await?;
         Ok(review)
     }
 
@@ -301,12 +355,24 @@ impl AdminService {
         ) {
             return Err(AdminError::Forbidden);
         }
+        let before_review = self
+            .store
+            .reviews()
+            .get(&actor.scope.school_id, operation_id)
+            .await?;
         let approved = self
             .store
             .reviews()
             .approve(&actor.scope.school_id, operation_id, &actor.id)
             .await?;
-        self.audit(actor, "review.approve", operation_id).await?;
+        self.audit(
+            actor,
+            "review.approve",
+            operation_id,
+            before_review.as_ref(),
+            Some(&approved),
+        )
+        .await?;
         Ok(approved)
     }
 
@@ -323,8 +389,20 @@ impl AdminService {
         if record.asset_id.is_empty() {
             record.asset_id = Uuid::new_v4().to_string();
         }
+        let before = self
+            .store
+            .assets()
+            .get(&record.school_id, &record.asset_id)
+            .await?;
         self.store.assets().put(&record).await?;
-        self.audit(actor, "asset.put", &record.asset_id).await?;
+        self.audit(
+            actor,
+            "asset.put",
+            &record.asset_id,
+            before.as_ref(),
+            Some(&record),
+        )
+        .await?;
         Ok(record)
     }
 
@@ -620,6 +698,56 @@ mod tests {
             svc.approve_review(&approver, &review.operation_id).await,
             Err(AdminError::Conflict)
         );
+    }
+
+    #[tokio::test]
+    async fn audit_records_before_and_after_snapshot_on_grade_update() {
+        let store: Arc<dyn AdminStore> =
+            Arc::new(admin_storage::SqliteStore::open(":memory:").unwrap());
+        let svc = AdminService::new(
+            Arc::clone(&store),
+            Arc::new(RecordingEvents::default()),
+            fixed_clock(),
+        );
+        let mut teacher_scope = drafftink_contracts::Scope::new("school-1");
+        teacher_scope.class_ids.push("class-1".into());
+        teacher_scope.subject_ids.push("math".into());
+        let teacher = Actor::new("teacher-1", ActorRole::Teacher, teacher_scope);
+        let mut record = GradeRecord {
+            record_id: "grade-1".into(),
+            school_id: "school-1".into(),
+            class_id: "class-1".into(),
+            subject_id: "math".into(),
+            student_id: "stu-1".into(),
+            exam_name: "midterm".into(),
+            score: 85,
+            max_score: 100,
+            entered_by: String::new(),
+            entered_at: Utc::now(),
+            comment: None,
+        };
+        svc.enter_grade(&teacher, record.clone()).await.unwrap();
+        record.score = 95;
+        svc.enter_grade(&teacher, record).await.unwrap();
+
+        let dean = Actor::new(
+            "dean-1",
+            ActorRole::Dean,
+            drafftink_contracts::Scope::new("school-1"),
+        );
+        let mut logs = svc.audit_log(&dean).await.unwrap();
+        // audit_log 按 audit_id 排序，uuid 无序；按 action 找 grade.enter 的两条。
+        logs.retain(|e| e.action == "grade.enter");
+        assert_eq!(logs.len(), 2);
+        let first = logs.iter().find(|e| e.before_json.is_none()).unwrap();
+        assert!(first.after_json.as_ref().unwrap().contains("\"score\":85"));
+        let second = logs.iter().find(|e| e.before_json.is_some()).unwrap();
+        assert!(second
+            .before_json
+            .as_ref()
+            .unwrap()
+            .contains("\"score\":85"));
+        assert!(second.after_json.as_ref().unwrap().contains("\"score\":95"));
     }
 
     #[tokio::test]

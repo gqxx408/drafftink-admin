@@ -15,7 +15,7 @@
 3. **课表是主数据**：考勤与成绩引用课表；课表变更发 `timetable.changed` 事件，消费端自设终止条件避免循环。
 4. **事件脱敏**：正文只放 ID / 版本 / 日期，成绩分数、评语、学生个人信息一律不进事件。
 5. **L3 敏感**：成绩分数与评语字段加密是后续项，当前版本不进搜索索引与事件正文；发布必须双人复核（存储层强制审批人 ≠ 发起人，且复核只能从 proposed 跃迁一次）。
-6. **审计 append-only**：SQLite 触发器拒绝 UPDATE/DELETE；成绩发布与资产核销留痕。
+6. **审计 append-only**：SQLite 触发器拒绝 UPDATE/DELETE；每条记录带 `beforeJson`/`afterJson` 前后快照，可回答"改成了什么"；成绩发布与资产核销留痕。
 7. **错误信息**：`E_ADMIN_*` 稳定码只增不改；消息不含密钥、凭据、连接串。
 
 ## Crate 结构
@@ -71,7 +71,7 @@ cd web && npm install && npm run dev     # http://127.0.0.1:5273
 
 ## 数据模型
 
-SQLite 独立库，7 个迁移对象：`timetable`（版本 + 唯一班级时段）、`attendance`（学校/班级/学生/日/节次唯一）、`grade`（分数/满分/评语）、`asset`、`audit_log`（触发器禁改删）、`review_approval`、`event_outbox`（幂等键 `event_id`、`delivered_at` 标记投递）。所有查询带 `school_id`。
+SQLite 独立库，7 个迁移对象：`timetable`（版本 + 唯一班级时段）、`attendance`（学校/班级/学生/日/节次唯一）、`grade`（分数/满分/评语）、`asset`、`audit_log`（触发器禁改删 + `before_json`/`after_json` 前后快照）、`review_approval`、`event_outbox`（幂等键 `event_id`、`delivered_at` 标记投递）。所有查询带 `school_id`。
 
 ## 网页控制面板
 

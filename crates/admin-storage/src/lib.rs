@@ -34,6 +34,8 @@ impl SqliteStore {
             .map_err(|_| admin_ports::AdminError::Storage)?;
         conn.execute_batch(include_str!("../migrations/0002_outbox.sql"))
             .map_err(|_| admin_ports::AdminError::Storage)?;
+        conn.execute_batch(include_str!("../migrations/0003_audit_diff.sql"))
+            .map_err(|_| admin_ports::AdminError::Storage)?;
         let conn: SharedConn = Arc::new(Mutex::new(conn));
         Ok(Self {
             timetables: TimetablesSqlite {

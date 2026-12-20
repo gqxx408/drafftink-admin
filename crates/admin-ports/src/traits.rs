@@ -20,12 +20,14 @@ pub trait TimetableRepo: Send + Sync {
 pub trait AttendanceRepo: Send + Sync {
     async fn put(&self, record: &AttendanceRecord) -> AdminResult<()>;
     async fn list(&self, query: &AttendanceQuery) -> AdminResult<Vec<AttendanceRecord>>;
+    async fn get(&self, school_id: &str, record_id: &str) -> AdminResult<Option<AttendanceRecord>>;
 }
 
 #[async_trait]
 pub trait GradeRepo: Send + Sync {
     async fn put(&self, record: &GradeRecord) -> AdminResult<()>;
     async fn list(&self, query: &GradeQuery) -> AdminResult<Vec<GradeRecord>>;
+    async fn get(&self, school_id: &str, record_id: &str) -> AdminResult<Option<GradeRecord>>;
 }
 
 #[async_trait]

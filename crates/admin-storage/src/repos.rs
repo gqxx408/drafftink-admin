@@ -160,6 +160,32 @@ impl AttendanceRepo for AttendanceSqlite {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| storage_err())
     }
+
+    async fn get(&self, school_id: &str, record_id: &str) -> AdminResult<Option<AttendanceRecord>> {
+        let conn = self.conn.lock().map_err(|_| storage_err())?;
+        conn.query_row(
+            "SELECT record_id,school_id,class_id,student_id,day,period_index,status,marked_by,marked_at
+             FROM attendance WHERE school_id=?1 AND record_id=?2",
+            params![school_id, record_id],
+            |r| {
+                let raw: String = r.get(6)?;
+                Ok(AttendanceRecord {
+                    record_id: r.get(0)?,
+                    school_id: r.get(1)?,
+                    class_id: r.get(2)?,
+                    student_id: r.get(3)?,
+                    day: r.get(4)?,
+                    period_index: r.get(5)?,
+                    status: AttendanceStatus::parse(&raw).ok_or(rusqlite::Error::InvalidQuery)?,
+                    marked_by: r.get(7)?,
+                    marked_at: parse_ts(r.get::<_, String>(8)?.as_str())
+                        .ok_or(rusqlite::Error::InvalidQuery)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|_| storage_err())
+    }
 }
 
 pub(crate) struct GradesSqlite {
@@ -221,6 +247,33 @@ impl GradeRepo for GradesSqlite {
         mapped
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| storage_err())
+    }
+
+    async fn get(&self, school_id: &str, record_id: &str) -> AdminResult<Option<GradeRecord>> {
+        let conn = self.conn.lock().map_err(|_| storage_err())?;
+        conn.query_row(
+            "SELECT record_id,school_id,class_id,subject_id,student_id,exam_name,score,max_score,entered_by,entered_at,comment
+             FROM grade WHERE school_id=?1 AND record_id=?2",
+            params![school_id, record_id],
+            |r| {
+                Ok(GradeRecord {
+                    record_id: r.get(0)?,
+                    school_id: r.get(1)?,
+                    class_id: r.get(2)?,
+                    subject_id: r.get(3)?,
+                    student_id: r.get(4)?,
+                    exam_name: r.get(5)?,
+                    score: r.get(6)?,
+                    max_score: r.get(7)?,
+                    entered_by: r.get(8)?,
+                    entered_at: parse_ts(r.get::<_, String>(9)?.as_str())
+                        .ok_or(rusqlite::Error::InvalidQuery)?,
+                    comment: r.get(10)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|_| storage_err())
     }
 }
 
@@ -305,15 +358,17 @@ impl AuditRepo for AuditSqlite {
     async fn append(&self, entry: &AuditEntry) -> AdminResult<()> {
         let conn = self.conn.lock().map_err(|_| storage_err())?;
         conn.execute(
-            "INSERT INTO audit_log(audit_id,school_id,actor_id,action,target_id,occurred_at)
-             VALUES(?1,?2,?3,?4,?5,?6)",
+            "INSERT INTO audit_log(audit_id,school_id,actor_id,action,target_id,occurred_at,before_json,after_json)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
             params![
                 entry.audit_id,
                 entry.school_id,
                 entry.actor_id,
                 entry.action,
                 entry.target_id,
-                entry.occurred_at.to_rfc3339()
+                entry.occurred_at.to_rfc3339(),
+                entry.before_json,
+                entry.after_json
             ],
         )
         .map_err(|_| storage_err())?;
@@ -324,7 +379,7 @@ impl AuditRepo for AuditSqlite {
         let conn = self.conn.lock().map_err(|_| storage_err())?;
         let mut stmt = conn
             .prepare(
-                "SELECT audit_id,school_id,actor_id,action,target_id,occurred_at
+                "SELECT audit_id,school_id,actor_id,action,target_id,occurred_at,before_json,after_json
                  FROM audit_log WHERE school_id=?1 ORDER BY audit_id",
             )
             .map_err(|_| storage_err())?;
@@ -338,6 +393,8 @@ impl AuditRepo for AuditSqlite {
                     target_id: r.get(4)?,
                     occurred_at: parse_ts(r.get::<_, String>(5)?.as_str())
                         .ok_or(rusqlite::Error::InvalidQuery)?,
+                    before_json: r.get(6)?,
+                    after_json: r.get(7)?,
                 })
             })
             .map_err(|_| storage_err())?;

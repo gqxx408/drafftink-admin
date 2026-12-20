@@ -77,12 +77,20 @@ onMounted(() => {
         <section v-else>
           <h2>审计日志（append-only）</h2>
           <table>
-            <thead><tr><th>时间</th><th>操作人</th><th>动作</th><th>对象</th></tr></thead>
+            <thead><tr><th>时间</th><th>操作人</th><th>动作</th><th>对象</th><th>变更</th></tr></thead>
             <tbody>
               <tr v-for="a in audit" :key="a.auditId">
                 <td>{{ a.occurredAt }}</td><td>{{ a.actorId }}</td><td>{{ a.action }}</td><td>{{ a.targetId }}</td>
+                <td>
+                  <details v-if="a.beforeJson || a.afterJson">
+                    <summary>查看</summary>
+                    <pre class="audit-diff">前：{{ a.beforeJson ?? '（新建）' }}
+后：{{ a.afterJson ?? '（删除）' }}</pre>
+                  </details>
+                  <span v-else class="hint">—</span>
+                </td>
               </tr>
-              <tr v-if="!audit.length"><td colspan="4" class="empty">暂无审计记录</td></tr>
+              <tr v-if="!audit.length"><td colspan="5" class="empty">暂无审计记录</td></tr>
             </tbody>
           </table>
         </section>
@@ -112,5 +120,6 @@ table { border-collapse: collapse; width: 100%; font-size: 13px; margin-top: 8px
 th, td { border: 1px solid #ddd; padding: 5px 8px; text-align: left; }
 .error { color: #c62828; }
 .hint { color: #666; font-size: 12px; }
+.audit-diff { white-space: pre-wrap; word-break: break-all; max-width: 420px; margin: 4px 0 0; font-size: 12px; }
 .empty { color: #888; text-align: center; }
 </style>
