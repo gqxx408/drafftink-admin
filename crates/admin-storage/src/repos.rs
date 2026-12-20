@@ -378,8 +378,16 @@ impl ReviewRepo for ReviewsSqlite {
             .get(school_id, operation_id)
             .await?
             .ok_or(AdminError::NotFound)?;
-        if review.approver_id.as_deref() == Some(approver_id) {
+        // 双人复核红线：审批人不得与发起人相同；发起人自己批准等于没有复核。
+        if review.proposer_id == approver_id {
             return Err(AdminError::Forbidden);
+        }
+        // 只允许从 proposed 跃迁；已 approved / rejected 的复核不得重复批准。
+        if review.state != "proposed" {
+            return Err(AdminError::Conflict);
+        }
+        if review.approver_id.is_some() {
+            return Err(AdminError::Conflict);
         }
         review.approver_id = Some(approver_id.to_owned());
         review.state = "approved".to_owned();

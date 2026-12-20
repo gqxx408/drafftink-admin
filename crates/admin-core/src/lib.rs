@@ -573,6 +573,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn two_person_review_rejects_self_approval_and_duplicate_approval() {
+        let store: Arc<dyn AdminStore> =
+            Arc::new(admin_storage::SqliteStore::open(":memory:").unwrap());
+        let svc = AdminService::new(
+            Arc::clone(&store),
+            Arc::new(RecordingEvents::default()),
+            fixed_clock(),
+        );
+        let proposer = Actor::new(
+            "dean-1",
+            ActorRole::Dean,
+            drafftink_contracts::Scope::new("school-1"),
+        );
+        let approver = Actor::new(
+            "dean-2",
+            ActorRole::Dean,
+            drafftink_contracts::Scope::new("school-1"),
+        );
+
+        let review = svc.publish_grade(&proposer, "grade-1").await.unwrap();
+        assert_eq!(review.state, "proposed");
+        assert_eq!(review.proposer_id, "dean-1");
+
+        // 红线：发起人自己批准必须被拒（此前 storage 只挡了重复审批，漏了这一条）。
+        assert_eq!(
+            svc.approve_review(&proposer, &review.operation_id).await,
+            Err(AdminError::Forbidden)
+        );
+
+        // 换一个有权角色批准：成功，状态跃迁为 approved，审批人落对。
+        let approved = svc
+            .approve_review(&approver, &review.operation_id)
+            .await
+            .unwrap();
+        assert_eq!(approved.state, "approved");
+        assert_eq!(approved.approver_id.as_deref(), Some("dean-2"));
+
+        // 已批准的复核不能被再次批准：
+        // 发起人先撞"审批人≠发起人"得到 Forbidden；其他审批人撞 state 检查得到 Conflict。
+        assert_eq!(
+            svc.approve_review(&proposer, &review.operation_id).await,
+            Err(AdminError::Forbidden)
+        );
+        assert_eq!(
+            svc.approve_review(&approver, &review.operation_id).await,
+            Err(AdminError::Conflict)
+        );
+    }
+
+    #[tokio::test]
     async fn outbox_mark_delivered_and_school_isolation() {
         let store: Arc<dyn AdminStore> =
             Arc::new(admin_storage::SqliteStore::open(":memory:").unwrap());
