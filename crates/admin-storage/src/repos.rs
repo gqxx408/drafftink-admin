@@ -3,12 +3,22 @@
 use admin_ports::{
     AdminError, AdminResult, AssetRecord, AssetRepo, AttendanceQuery, AttendanceRecord,
     AttendanceRepo, AttendanceStatus, AuditEntry, AuditRepo, GradeQuery, GradeRecord, GradeRepo,
-    ReviewApproval, ReviewRepo, TimetableEntry, TimetableQuery, TimetableRepo,
+    ReviewApproval, ReviewRepo, ReviewState, TimetableEntry, TimetableQuery, TimetableRepo,
 };
 use async_trait::async_trait;
 use rusqlite::{params, OptionalExtension};
 
 use crate::{parse_ts, SharedConn};
+
+/// 旧库 state 列是字符串；未知值按非法数据处理，绝不静默当 proposed。
+fn parse_review_state(raw: &str) -> Option<ReviewState> {
+    match raw {
+        "proposed" => Some(ReviewState::Proposed),
+        "approved" => Some(ReviewState::Approved),
+        "rejected" => Some(ReviewState::Rejected),
+        _ => None,
+    }
+}
 
 fn storage_err() -> AdminError {
     AdminError::Storage
@@ -417,7 +427,7 @@ impl ReviewRepo for ReviewsSqlite {
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
             params![
                 review.operation_id, review.school_id, review.operation, review.target_id,
-                review.proposer_id, review.approver_id, review.state,
+                review.proposer_id, review.approver_id, review.state.as_str(),
                 review.created_at.to_rfc3339()
             ],
         )
@@ -440,18 +450,41 @@ impl ReviewRepo for ReviewsSqlite {
             return Err(AdminError::Forbidden);
         }
         // 只允许从 proposed 跃迁；已 approved / rejected 的复核不得重复批准。
-        if review.state != "proposed" {
-            return Err(AdminError::Conflict);
-        }
-        if review.approver_id.is_some() {
+        if review.state != ReviewState::Proposed || review.approver_id.is_some() {
             return Err(AdminError::Conflict);
         }
         review.approver_id = Some(approver_id.to_owned());
-        review.state = "approved".to_owned();
+        review.state = ReviewState::Approved;
         let conn = self.conn.lock().map_err(|_| storage_err())?;
         conn.execute(
             "UPDATE review_approval SET approver_id=?1,state=?2 WHERE school_id=?3 AND operation_id=?4",
-            params![review.approver_id, review.state, school_id, operation_id],
+            params![review.approver_id, review.state.as_str(), school_id, operation_id],
+        )
+        .map_err(|_| storage_err())?;
+        Ok(review)
+    }
+
+    async fn reject(
+        &self,
+        school_id: &str,
+        operation_id: &str,
+        rejecter_id: &str,
+    ) -> AdminResult<ReviewApproval> {
+        let mut review = self
+            .get(school_id, operation_id)
+            .await?
+            .ok_or(AdminError::NotFound)?;
+        if review.proposer_id == rejecter_id {
+            return Err(AdminError::Forbidden);
+        }
+        if review.state != ReviewState::Proposed {
+            return Err(AdminError::Conflict);
+        }
+        review.state = ReviewState::Rejected;
+        let conn = self.conn.lock().map_err(|_| storage_err())?;
+        conn.execute(
+            "UPDATE review_approval SET state=?1 WHERE school_id=?2 AND operation_id=?3",
+            params![review.state.as_str(), school_id, operation_id],
         )
         .map_err(|_| storage_err())?;
         Ok(review)
@@ -475,7 +508,8 @@ impl ReviewRepo for ReviewsSqlite {
                     target_id: r.get(3)?,
                     proposer_id: r.get(4)?,
                     approver_id: r.get(5)?,
-                    state: r.get(6)?,
+                    state: parse_review_state(r.get::<_, String>(6)?.as_str())
+                        .ok_or(rusqlite::Error::InvalidQuery)?,
                     created_at: parse_ts(r.get::<_, String>(7)?.as_str())
                         .ok_or(rusqlite::Error::InvalidQuery)?,
                 })

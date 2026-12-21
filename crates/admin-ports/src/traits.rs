@@ -52,6 +52,13 @@ pub trait ReviewRepo: Send + Sync {
         operation_id: &str,
         approver_id: &str,
     ) -> AdminResult<ReviewApproval>;
+    /// 驳回复核：只有 proposed 可驳回；驳回人由审计日志记录，不占 approver_id。
+    async fn reject(
+        &self,
+        school_id: &str,
+        operation_id: &str,
+        rejecter_id: &str,
+    ) -> AdminResult<ReviewApproval>;
     async fn get(&self, school_id: &str, operation_id: &str)
         -> AdminResult<Option<ReviewApproval>>;
 }

@@ -58,6 +58,7 @@ cd web && npm install && npm run dev     # http://127.0.0.1:5273
 | GET/POST | `/api/admin/grades` | 成绩列表 / 录入（L3，发 `grade.updated`） |
 | POST | `/api/admin/grades/publish` | 成绩发布：校验目标存在后提出双人复核（复核通过才发 `grade.published`） |
 | POST | `/api/admin/reviews/approve` | 复核通过（proposer ≠ approver） |
+| POST | `/api/admin/reviews/reject` | 驳回复核（仅 proposed 可驳回，驳回后可按同一对象重新提出） |
 | GET/POST | `/api/admin/assets` | 资产列表 / 台账写入 |
 | GET | `/api/admin/audit` | append-only 审计日志 |
 | GET | `/api/admin/outbox?limit=100` | 拉取本校待投递事件（消费方按 `event_id` 幂等处理） |
@@ -71,7 +72,7 @@ cd web && npm install && npm run dev     # http://127.0.0.1:5273
 
 ## 数据模型
 
-SQLite 独立库，7 个迁移对象：`timetable`（版本 + 唯一班级时段）、`attendance`（学校/班级/学生/日/节次唯一）、`grade`（分数/满分/评语）、`asset`、`audit_log`（触发器禁改删 + `before_json`/`after_json` 前后快照）、`review_approval`、`event_outbox`（幂等键 `event_id`、`delivered_at` 标记投递）。所有查询带 `school_id`。
+SQLite 独立库，7 个迁移对象：`timetable`（版本 + 唯一班级时段）、`attendance`（学校/班级/学生/日/节次唯一）、`grade`（分数/满分/评语）、`asset`、`audit_log`（触发器禁改删 + `before_json`/`after_json` 前后快照）、`review_approval`（状态机 proposed → approved / rejected）、`event_outbox`（幂等键 `event_id`、`delivered_at` 标记投递）。所有查询带 `school_id`。
 
 ## 网页控制面板
 

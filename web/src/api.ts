@@ -111,7 +111,7 @@ export interface ReviewApproval {
   targetId: string
   proposerId: string
   approverId: string | null
-  state: string
+  state: 'proposed' | 'approved' | 'rejected'
   createdAt: string
 }
 
@@ -138,6 +138,8 @@ export const api = {
   },
   approve: (operationId: string) =>
     request<ReviewApproval>('/reviews/approve', { method: 'POST', body: JSON.stringify({ operationId }) }),
+  reject: (operationId: string) =>
+    request<ReviewApproval>('/reviews/reject', { method: 'POST', body: JSON.stringify({ operationId }) }),
   assets: {
     list: () => request<AssetRecord[]>('/assets'),
     put: (record: AssetRecord) =>

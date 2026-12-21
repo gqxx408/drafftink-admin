@@ -230,6 +230,20 @@ async fn approve_review(
     ))
 }
 
+async fn reject_review(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ApproveRequest>,
+) -> ApiResult<Json<ReviewApproval>> {
+    let actor = actor(&headers, &state)?;
+    Ok(Json(
+        state
+            .service
+            .reject_review(&actor, &req.operation_id)
+            .await?,
+    ))
+}
+
 // ---- 资产 ----
 
 async fn list_assets(
@@ -355,6 +369,7 @@ fn router_inner(state: AppState, include_health_and_static: bool) -> Router {
         .route("/api/admin/grades", get(list_grades).post(put_grade))
         .route("/api/admin/grades/publish", post(publish_grade))
         .route("/api/admin/reviews/approve", post(approve_review))
+        .route("/api/admin/reviews/reject", post(reject_review))
         .route("/api/admin/assets", get(list_assets).post(put_asset))
         .route("/api/admin/audit", get(audit_log))
         .route("/api/admin/outbox", get(list_outbox))

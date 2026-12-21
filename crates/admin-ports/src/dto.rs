@@ -143,6 +143,26 @@ pub struct AuditEntry {
     pub after_json: Option<String>,
 }
 
+/// 复核状态机：提出 → 批准 / 驳回。wire 值保持 snake_case，与旧库字符串兼容。
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewState {
+    #[default]
+    Proposed,
+    Approved,
+    Rejected,
+}
+
+impl ReviewState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Proposed => "proposed",
+            Self::Approved => "approved",
+            Self::Rejected => "rejected",
+        }
+    }
+}
+
 /// 双人复核：成绩发布与资产核销必须两人。
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -153,7 +173,7 @@ pub struct ReviewApproval {
     pub target_id: String,
     pub proposer_id: String,
     pub approver_id: Option<String>,
-    pub state: String,
+    pub state: ReviewState,
     pub created_at: DateTime<Utc>,
 }
 

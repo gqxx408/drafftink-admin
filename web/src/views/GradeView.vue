@@ -80,6 +80,16 @@ async function approve(operationId: string) {
   }
 }
 
+async function reject(operationId: string) {
+  error.value = ''
+  try {
+    const result = await api.reject(operationId)
+    reviews.value = reviews.value.map((r) => (r.operationId === operationId ? result : r))
+  } catch (e) {
+    error.value = (e as Error).message
+  }
+}
+
 const draft = ref({ studentId: '', subjectId: 'math', examName: 'midterm', score: 0, maxScore: 100 })
 
 async function addGrade() {
@@ -128,7 +138,10 @@ async function addGrade() {
     <ul>
       <li v-for="r in reviews" :key="r.operationId">
         {{ r.operation }} → {{ r.targetId }}（{{ r.state }}）
-        <button type="button" @click="approve(r.operationId)">复核通过</button>
+        <template v-if="r.state === 'proposed'">
+          <button type="button" @click="approve(r.operationId)">复核通过</button>
+          <button type="button" @click="reject(r.operationId)">驳回</button>
+        </template>
       </li>
       <li v-if="!reviews.length" class="empty">暂无复核申请</li>
     </ul>

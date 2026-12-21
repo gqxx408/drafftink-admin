@@ -6,7 +6,8 @@ use std::sync::Arc;
 use admin_domain::{can, timetable_conflict, valid_score, Action};
 use admin_ports::{
     AdminError, AdminResult, AdminStore, AssetRecord, AttendanceRecord, AuditEntry, Clock,
-    EventPublisher, GradeQuery, GradeRecord, ReviewApproval, TimetableEntry, TimetableQuery,
+    EventPublisher, GradeQuery, GradeRecord, ReviewApproval, ReviewState, TimetableEntry,
+    TimetableQuery,
 };
 use chrono::{TimeZone, Utc};
 use drafftink_contracts::{Actor, EventEnvelope, EventPayload, SCHEMA_VERSION};
@@ -326,7 +327,7 @@ impl AdminService {
             target_id: record_id.to_owned(),
             proposer_id: actor.id.clone(),
             approver_id: None,
-            state: "proposed".to_owned(),
+            state: ReviewState::Proposed,
             created_at: self.clock.now(),
         };
         self.store.reviews().propose(&review).await?;
@@ -405,6 +406,48 @@ impl AdminService {
             self.events.publish(envelope).await?;
         }
         Ok(approved)
+    }
+
+    /// 驳回复核：与批准同权限，驳回人由审计日志记录。驳回后可用同一 target 重新提出。
+    pub async fn reject_review(
+        &self,
+        actor: &Actor,
+        operation_id: &str,
+    ) -> AdminResult<ReviewApproval> {
+        if !can(
+            actor,
+            Action::GradePublish,
+            &actor.scope.school_id,
+            None,
+            None,
+        ) && !can(
+            actor,
+            Action::AssetWriteOff,
+            &actor.scope.school_id,
+            None,
+            None,
+        ) {
+            return Err(AdminError::Forbidden);
+        }
+        let before = self
+            .store
+            .reviews()
+            .get(&actor.scope.school_id, operation_id)
+            .await?;
+        let rejected = self
+            .store
+            .reviews()
+            .reject(&actor.scope.school_id, operation_id, &actor.id)
+            .await?;
+        self.audit(
+            actor,
+            "review.reject",
+            operation_id,
+            before.as_ref(),
+            Some(&rejected),
+        )
+        .await?;
+        Ok(rejected)
     }
 
     // ---- 资产 ----
@@ -721,7 +764,7 @@ mod tests {
         .unwrap();
 
         let review = svc.publish_grade(&proposer, "grade-1").await.unwrap();
-        assert_eq!(review.state, "proposed");
+        assert_eq!(review.state, ReviewState::Proposed);
         assert_eq!(review.proposer_id, "dean-1");
 
         // 红线：发起人自己批准必须被拒（此前 storage 只挡了重复审批，漏了这一条）。
@@ -735,7 +778,7 @@ mod tests {
             .approve_review(&approver, &review.operation_id)
             .await
             .unwrap();
-        assert_eq!(approved.state, "approved");
+        assert_eq!(approved.state, ReviewState::Approved);
         assert_eq!(approved.approver_id.as_deref(), Some("dean-2"));
 
         // 复核通过才发 grade.published；正文只带引用，不含分数。
@@ -763,6 +806,70 @@ mod tests {
             svc.approve_review(&approver, &review.operation_id).await,
             Err(AdminError::Conflict)
         );
+    }
+
+    #[tokio::test]
+    async fn review_can_be_rejected_and_reproposed() {
+        let store: Arc<dyn AdminStore> =
+            Arc::new(admin_storage::SqliteStore::open(":memory:").unwrap());
+        let svc = AdminService::new(
+            Arc::clone(&store),
+            Arc::new(RecordingEvents::default()),
+            fixed_clock(),
+        );
+        let proposer = Actor::new(
+            "dean-1",
+            ActorRole::Dean,
+            drafftink_contracts::Scope::new("school-1"),
+        );
+        let decider = Actor::new(
+            "dean-2",
+            ActorRole::Dean,
+            drafftink_contracts::Scope::new("school-1"),
+        );
+        let mut teacher_scope = drafftink_contracts::Scope::new("school-1");
+        teacher_scope.class_ids.push("class-1".into());
+        teacher_scope.subject_ids.push("math".into());
+        let teacher = Actor::new("teacher-1", ActorRole::Teacher, teacher_scope);
+        svc.enter_grade(
+            &teacher,
+            GradeRecord {
+                record_id: "grade-1".into(),
+                school_id: "school-1".into(),
+                class_id: "class-1".into(),
+                subject_id: "math".into(),
+                student_id: "stu-1".into(),
+                exam_name: "midterm".into(),
+                score: 90,
+                max_score: 100,
+                entered_by: String::new(),
+                entered_at: Utc::now(),
+                comment: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let review = svc.publish_grade(&proposer, "grade-1").await.unwrap();
+        // 发起人不能自己驳回；换人有权限的角色驳回。
+        assert_eq!(
+            svc.reject_review(&proposer, &review.operation_id).await,
+            Err(AdminError::Forbidden)
+        );
+        let rejected = svc
+            .reject_review(&decider, &review.operation_id)
+            .await
+            .unwrap();
+        assert_eq!(rejected.state, ReviewState::Rejected);
+        // 驳回后不能再批准。
+        assert_eq!(
+            svc.approve_review(&decider, &review.operation_id).await,
+            Err(AdminError::Conflict)
+        );
+        // 同一 target 可重新提出，新复核回到 proposed。
+        let again = svc.publish_grade(&proposer, "grade-1").await.unwrap();
+        assert_eq!(again.state, ReviewState::Proposed);
+        assert_ne!(again.operation_id, review.operation_id);
     }
 
     #[tokio::test]
