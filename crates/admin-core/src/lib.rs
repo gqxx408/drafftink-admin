@@ -313,6 +313,12 @@ impl AdminService {
         ) {
             return Err(AdminError::Forbidden);
         }
+        // 目标必须存在且属于本校：否则可为编造的 ID 发起复核。
+        self.store
+            .grades()
+            .get(&actor.scope.school_id, record_id)
+            .await?
+            .ok_or(AdminError::NotFound)?;
         let review = ReviewApproval {
             operation_id: Uuid::new_v4().to_string(),
             school_id: actor.scope.school_id.clone(),
@@ -373,6 +379,31 @@ impl AdminService {
             Some(&approved),
         )
         .await?;
+
+        // 真正的状态跃迁发生在复核通过，不是"提出复核"时。
+        // grade.published 只带稳定引用，分数/评语由订阅方按 record_id 同步拉取。
+        if approved.operation == "grade.publish" {
+            let record = self
+                .store
+                .grades()
+                .get(&approved.school_id, &approved.target_id)
+                .await?
+                .ok_or(AdminError::NotFound)?;
+            let envelope = self.event(
+                actor,
+                EventPayload::GradePublished {
+                    school_id: record.school_id,
+                    class_id: record.class_id,
+                    subject_id: record.subject_id,
+                    record_id: record.record_id,
+                    review_id: approved.operation_id.clone(),
+                },
+            );
+            envelope
+                .validate()
+                .map_err(|_| AdminError::InvalidArgument)?;
+            self.events.publish(envelope).await?;
+        }
         Ok(approved)
     }
 
@@ -654,11 +685,8 @@ mod tests {
     async fn two_person_review_rejects_self_approval_and_duplicate_approval() {
         let store: Arc<dyn AdminStore> =
             Arc::new(admin_storage::SqliteStore::open(":memory:").unwrap());
-        let svc = AdminService::new(
-            Arc::clone(&store),
-            Arc::new(RecordingEvents::default()),
-            fixed_clock(),
-        );
+        let events = Arc::new(OutboxEventPublisher::new(Arc::clone(&store)));
+        let svc = AdminService::new(Arc::clone(&store), events, fixed_clock());
         let proposer = Actor::new(
             "dean-1",
             ActorRole::Dean,
@@ -669,6 +697,28 @@ mod tests {
             ActorRole::Dean,
             drafftink_contracts::Scope::new("school-1"),
         );
+        let mut teacher_scope = drafftink_contracts::Scope::new("school-1");
+        teacher_scope.class_ids.push("class-1".into());
+        teacher_scope.subject_ids.push("math".into());
+        let teacher = Actor::new("teacher-1", ActorRole::Teacher, teacher_scope);
+        svc.enter_grade(
+            &teacher,
+            GradeRecord {
+                record_id: "grade-1".into(),
+                school_id: "school-1".into(),
+                class_id: "class-1".into(),
+                subject_id: "math".into(),
+                student_id: "stu-1".into(),
+                exam_name: "midterm".into(),
+                score: 90,
+                max_score: 100,
+                entered_by: String::new(),
+                entered_at: Utc::now(),
+                comment: None,
+            },
+        )
+        .await
+        .unwrap();
 
         let review = svc.publish_grade(&proposer, "grade-1").await.unwrap();
         assert_eq!(review.state, "proposed");
@@ -688,6 +738,21 @@ mod tests {
         assert_eq!(approved.state, "approved");
         assert_eq!(approved.approver_id.as_deref(), Some("dean-2"));
 
+        // 复核通过才发 grade.published；正文只带引用，不含分数。
+        let pending = svc.pending_outbox(&approver, 100).await.unwrap();
+        let published: Vec<_> = pending
+            .iter()
+            .filter(|e| e.topic == "grade.published")
+            .collect();
+        assert_eq!(published.len(), 1);
+        assert!(!published[0].payload_json.contains("score"));
+        assert!(published[0].payload_json.contains("grade-1"));
+        let parsed: EventEnvelope = serde_json::from_str(&published[0].payload_json).unwrap();
+        assert_eq!(
+            parsed.kind(),
+            drafftink_contracts::EventKind::GradePublished
+        );
+
         // 已批准的复核不能被再次批准：
         // 发起人先撞"审批人≠发起人"得到 Forbidden；其他审批人撞 state 检查得到 Conflict。
         assert_eq!(
@@ -697,6 +762,26 @@ mod tests {
         assert_eq!(
             svc.approve_review(&approver, &review.operation_id).await,
             Err(AdminError::Conflict)
+        );
+    }
+
+    #[tokio::test]
+    async fn publish_grade_rejects_unknown_or_cross_school_target() {
+        let store: Arc<dyn AdminStore> =
+            Arc::new(admin_storage::SqliteStore::open(":memory:").unwrap());
+        let svc = AdminService::new(
+            Arc::clone(&store),
+            Arc::new(RecordingEvents::default()),
+            fixed_clock(),
+        );
+        let dean1 = Actor::new(
+            "dean-1",
+            ActorRole::Dean,
+            drafftink_contracts::Scope::new("school-1"),
+        );
+        assert_eq!(
+            svc.publish_grade(&dean1, "nonexistent").await,
+            Err(AdminError::NotFound)
         );
     }
 

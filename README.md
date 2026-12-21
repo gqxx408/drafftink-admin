@@ -56,7 +56,7 @@ cd web && npm install && npm run dev     # http://127.0.0.1:5273
 | GET/POST | `/api/admin/timetable` | 课表列表（按学校/班级）/ 写入（冲突检测 + 发事件） |
 | GET/POST | `/api/admin/attendance` | 考勤列表 / 登记（发 `attendance.marked`） |
 | GET/POST | `/api/admin/grades` | 成绩列表 / 录入（L3，发 `grade.updated`） |
-| POST | `/api/admin/grades/publish` | 成绩发布：提出双人复核 |
+| POST | `/api/admin/grades/publish` | 成绩发布：校验目标存在后提出双人复核（复核通过才发 `grade.published`） |
 | POST | `/api/admin/reviews/approve` | 复核通过（proposer ≠ approver） |
 | GET/POST | `/api/admin/assets` | 资产列表 / 台账写入 |
 | GET | `/api/admin/audit` | append-only 审计日志 |
@@ -65,9 +65,9 @@ cd web && npm install && npm run dev     # http://127.0.0.1:5273
 
 ## 事件 outbox（生产端）
 
-课表 / 考勤 / 成绩写入时，`OutboxEventPublisher` 把契约 `EventEnvelope` 序列化后落 `event_outbox` 表——进程重启不丢。消费方通过 `GET /api/admin/outbox` 拉取本校待投递事件，处理后用 `POST /api/admin/outbox/deliver` 确认；同一 `event_id` 重复追加不会产生第二条（幂等）。查询与确认都强制 `school_id` 过滤，跨校返回 `E_ADMIN_NOT_FOUND`。
+课表 / 考勤 / 成绩录入时发 `timetable.changed` / `attendance.marked` / `grade.updated`；**成绩经双人复核通过后**另发 `grade.published`——这是草稿到正式发布的跃迁点，不是"提出复核"时。`OutboxEventPublisher` 把契约 `EventEnvelope` 序列化后落 `event_outbox` 表——进程重启不丢。消费方通过 `GET /api/admin/outbox` 拉取本校待投递事件，处理后用 `POST /api/admin/outbox/deliver` 确认；同一 `event_id` 重复追加不会产生第二条（幂等）。查询与确认都强制 `school_id` 过滤，跨校返回 `E_ADMIN_NOT_FOUND`。
 
-事件正文只有 ID / 版本 / 日期，不含成绩分数、评语、学生个人信息。消费端尚未接入（当前只完成生产端）——跨产品订阅将在后续版本实现。
+事件正文只有 ID / 版本 / 日期 / 稳定引用，不含成绩分数、评语、学生个人信息；`grade.published` 只带 `record_id` 与 `review_id`，订阅方按需同步详情。消费端尚未接入（当前只完成生产端）——跨产品订阅将在后续版本实现。
 
 ## 数据模型
 
