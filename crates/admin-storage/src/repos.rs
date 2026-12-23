@@ -20,6 +20,129 @@ fn parse_review_state(raw: &str) -> Option<ReviewState> {
     }
 }
 
+// 事务级写入 helper：普通仓储方法与 AtomicCommit 共用同一份 SQL，避免口径漂移。
+pub(crate) fn write_timetable(
+    conn: &rusqlite::Connection,
+    entry: &TimetableEntry,
+) -> AdminResult<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO timetable(entry_id,school_id,class_id,subject_id,teacher_id,weekday,period_index,room,version)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        params![
+            entry.entry_id, entry.school_id, entry.class_id, entry.subject_id,
+            entry.teacher_id, entry.weekday, entry.period_index, entry.room, entry.version
+        ],
+    )
+    .map_err(|_| storage_err())?;
+    Ok(())
+}
+
+pub(crate) fn write_attendance(
+    conn: &rusqlite::Connection,
+    record: &AttendanceRecord,
+) -> AdminResult<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO attendance(record_id,school_id,class_id,student_id,day,period_index,status,marked_by,marked_at)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        params![
+            record.record_id, record.school_id, record.class_id, record.student_id,
+            record.day, record.period_index, record.status.as_str(), record.marked_by,
+            record.marked_at.to_rfc3339()
+        ],
+    )
+    .map_err(|_| storage_err())?;
+    Ok(())
+}
+
+pub(crate) fn write_grade(conn: &rusqlite::Connection, record: &GradeRecord) -> AdminResult<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO grade(record_id,school_id,class_id,subject_id,student_id,exam_name,score,max_score,entered_by,entered_at,comment)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+        params![
+            record.record_id, record.school_id, record.class_id, record.subject_id,
+            record.student_id, record.exam_name, record.score, record.max_score,
+            record.entered_by, record.entered_at.to_rfc3339(), record.comment
+        ],
+    )
+    .map_err(|_| storage_err())?;
+    Ok(())
+}
+
+pub(crate) fn write_asset(conn: &rusqlite::Connection, record: &AssetRecord) -> AdminResult<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO asset(asset_id,school_id,name,category,location,custodian_id,checked_at)
+         VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        params![
+            record.asset_id, record.school_id, record.name, record.category,
+            record.location, record.custodian_id,
+            record.checked_at.map(|d| d.to_rfc3339())
+        ],
+    )
+    .map_err(|_| storage_err())?;
+    Ok(())
+}
+
+pub(crate) fn write_review_propose(
+    conn: &rusqlite::Connection,
+    review: &ReviewApproval,
+) -> AdminResult<()> {
+    conn.execute(
+        "INSERT INTO review_approval(operation_id,school_id,operation,target_id,proposer_id,approver_id,state,created_at)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+        params![
+            review.operation_id, review.school_id, review.operation, review.target_id,
+            review.proposer_id, review.approver_id, review.state.as_str(),
+            review.created_at.to_rfc3339()
+        ],
+    )
+    .map_err(|_| storage_err())?;
+    Ok(())
+}
+
+pub(crate) fn write_audit(conn: &rusqlite::Connection, entry: &AuditEntry) -> AdminResult<()> {
+    conn.execute(
+        "INSERT INTO audit_log(audit_id,school_id,actor_id,action,target_id,occurred_at,before_json,after_json)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+        params![
+            entry.audit_id,
+            entry.school_id,
+            entry.actor_id,
+            entry.action,
+            entry.target_id,
+            entry.occurred_at.to_rfc3339(),
+            entry.before_json,
+            entry.after_json
+        ],
+    )
+    .map_err(|_| storage_err())?;
+    Ok(())
+}
+
+pub(crate) fn write_outbox(
+    conn: &rusqlite::Connection,
+    entry: &admin_ports::OutboxEntry,
+) -> AdminResult<bool> {
+    let changed = conn
+        .execute(
+            "INSERT OR IGNORE INTO event_outbox(
+                event_id,school_id,topic,schema_version,occurred_at,actor_id,payload_json,delivered_at,created_at
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![
+                entry.event_id,
+                entry.school_id,
+                entry.topic,
+                entry.schema_version,
+                entry.occurred_at.to_rfc3339(),
+                entry.actor_id,
+                entry.payload_json,
+                entry.delivered_at.map(|d| d.to_rfc3339()),
+                chrono::Utc::now().to_rfc3339(),
+            ],
+        )
+        .map_err(|_| storage_err())?;
+    Ok(changed > 0)
+}
+
 fn storage_err() -> AdminError {
     AdminError::Storage
 }
@@ -32,16 +155,7 @@ pub(crate) struct TimetablesSqlite {
 impl TimetableRepo for TimetablesSqlite {
     async fn put(&self, entry: &TimetableEntry) -> AdminResult<()> {
         let conn = self.conn.lock().map_err(|_| storage_err())?;
-        conn.execute(
-            "INSERT OR REPLACE INTO timetable(entry_id,school_id,class_id,subject_id,teacher_id,weekday,period_index,room,version)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-            params![
-                entry.entry_id, entry.school_id, entry.class_id, entry.subject_id,
-                entry.teacher_id, entry.weekday, entry.period_index, entry.room, entry.version
-            ],
-        )
-        .map_err(|_| storage_err())?;
-        Ok(())
+        write_timetable(&conn, entry)
     }
 
     async fn list(&self, query: &TimetableQuery) -> AdminResult<Vec<TimetableEntry>> {
@@ -128,17 +242,7 @@ pub(crate) struct AttendanceSqlite {
 impl AttendanceRepo for AttendanceSqlite {
     async fn put(&self, record: &AttendanceRecord) -> AdminResult<()> {
         let conn = self.conn.lock().map_err(|_| storage_err())?;
-        conn.execute(
-            "INSERT OR REPLACE INTO attendance(record_id,school_id,class_id,student_id,day,period_index,status,marked_by,marked_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-            params![
-                record.record_id, record.school_id, record.class_id, record.student_id,
-                record.day, record.period_index, record.status.as_str(), record.marked_by,
-                record.marked_at.to_rfc3339()
-            ],
-        )
-        .map_err(|_| storage_err())?;
-        Ok(())
+        write_attendance(&conn, record)
     }
 
     async fn list(&self, query: &AttendanceQuery) -> AdminResult<Vec<AttendanceRecord>> {
@@ -206,17 +310,7 @@ pub(crate) struct GradesSqlite {
 impl GradeRepo for GradesSqlite {
     async fn put(&self, record: &GradeRecord) -> AdminResult<()> {
         let conn = self.conn.lock().map_err(|_| storage_err())?;
-        conn.execute(
-            "INSERT OR REPLACE INTO grade(record_id,school_id,class_id,subject_id,student_id,exam_name,score,max_score,entered_by,entered_at,comment)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-            params![
-                record.record_id, record.school_id, record.class_id, record.subject_id,
-                record.student_id, record.exam_name, record.score, record.max_score,
-                record.entered_by, record.entered_at.to_rfc3339(), record.comment
-            ],
-        )
-        .map_err(|_| storage_err())?;
-        Ok(())
+        write_grade(&conn, record)
     }
 
     async fn list(&self, query: &GradeQuery) -> AdminResult<Vec<GradeRecord>> {
@@ -295,17 +389,7 @@ pub(crate) struct AssetsSqlite {
 impl AssetRepo for AssetsSqlite {
     async fn put(&self, record: &AssetRecord) -> AdminResult<()> {
         let conn = self.conn.lock().map_err(|_| storage_err())?;
-        conn.execute(
-            "INSERT OR REPLACE INTO asset(asset_id,school_id,name,category,location,custodian_id,checked_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7)",
-            params![
-                record.asset_id, record.school_id, record.name, record.category,
-                record.location, record.custodian_id,
-                record.checked_at.map(|d| d.to_rfc3339())
-            ],
-        )
-        .map_err(|_| storage_err())?;
-        Ok(())
+        write_asset(&conn, record)
     }
 
     async fn list(&self, school_id: &str) -> AdminResult<Vec<AssetRecord>> {
@@ -367,22 +451,7 @@ pub(crate) struct AuditSqlite {
 impl AuditRepo for AuditSqlite {
     async fn append(&self, entry: &AuditEntry) -> AdminResult<()> {
         let conn = self.conn.lock().map_err(|_| storage_err())?;
-        conn.execute(
-            "INSERT INTO audit_log(audit_id,school_id,actor_id,action,target_id,occurred_at,before_json,after_json)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-            params![
-                entry.audit_id,
-                entry.school_id,
-                entry.actor_id,
-                entry.action,
-                entry.target_id,
-                entry.occurred_at.to_rfc3339(),
-                entry.before_json,
-                entry.after_json
-            ],
-        )
-        .map_err(|_| storage_err())?;
-        Ok(())
+        write_audit(&conn, entry)
     }
 
     async fn list(&self, school_id: &str, _after: Option<&str>) -> AdminResult<Vec<AuditEntry>> {
@@ -422,17 +491,7 @@ pub(crate) struct ReviewsSqlite {
 impl ReviewRepo for ReviewsSqlite {
     async fn propose(&self, review: &ReviewApproval) -> AdminResult<()> {
         let conn = self.conn.lock().map_err(|_| storage_err())?;
-        conn.execute(
-            "INSERT INTO review_approval(operation_id,school_id,operation,target_id,proposer_id,approver_id,state,created_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-            params![
-                review.operation_id, review.school_id, review.operation, review.target_id,
-                review.proposer_id, review.approver_id, review.state.as_str(),
-                review.created_at.to_rfc3339()
-            ],
-        )
-        .map_err(|_| storage_err())?;
-        Ok(())
+        write_review_propose(&conn, review)
     }
 
     async fn approve(
@@ -528,25 +587,7 @@ pub(crate) struct OutboxSqlite {
 impl admin_ports::OutboxRepo for OutboxSqlite {
     async fn append(&self, entry: &admin_ports::OutboxEntry) -> AdminResult<bool> {
         let conn = self.conn.lock().map_err(|_| storage_err())?;
-        let changed = conn
-            .execute(
-                "INSERT OR IGNORE INTO event_outbox(
-                    event_id,school_id,topic,schema_version,occurred_at,actor_id,payload_json,delivered_at,created_at
-                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-                params![
-                    entry.event_id,
-                    entry.school_id,
-                    entry.topic,
-                    entry.schema_version,
-                    entry.occurred_at.to_rfc3339(),
-                    entry.actor_id,
-                    entry.payload_json,
-                    entry.delivered_at.map(|d| d.to_rfc3339()),
-                    chrono::Utc::now().to_rfc3339(),
-                ],
-            )
-            .map_err(|_| storage_err())?;
-        Ok(changed > 0)
+        write_outbox(&conn, entry)
     }
 
     async fn list_pending(

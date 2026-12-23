@@ -6,6 +6,8 @@
 >
 > 分层：`admin-ports → admin-domain → admin-core → admin-storage / admin-api`；core 零 FFI、零具体 I/O，时间由 `Clock` 注入。
 >
+> 原子性：所有写操作经 `AtomicCommit` 在单个 SQLite IMMEDIATE 事务内完成「业务写 + 审计 + outbox 事件」，任一步失败整体回滚，不存在无审计的修改或无事件的已发布状态。
+>
 > 四道闸门：Tauri/网页入口 → Rust 验短 token（aud=admin）→ RBAC + 数据域 → 存储层 `school_id` 强制过滤，默认拒绝。
 
 ## 硬性约束

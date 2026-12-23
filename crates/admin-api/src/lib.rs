@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use admin_core::{AdminService, OutboxEventPublisher};
+use admin_core::AdminService;
 use admin_ports::{
     AdminError, AdminResult, AssetRecord, AttendanceQuery, AttendanceRecord, AttendanceStatus,
     AuditEntry, GradeQuery, GradeRecord, OutboxEntry, ReviewApproval, SystemClock, TimetableEntry,
@@ -334,10 +334,7 @@ fn build_router_inner(config: &Config, standalone: bool) -> Result<Router, Strin
         vec![config.audience.clone()],
     ));
     let clock: Arc<SystemClock> = Arc::new(SystemClock);
-    let events = Arc::new(OutboxEventPublisher::new(
-        Arc::clone(&store) as Arc<dyn admin_ports::AdminStore>
-    ));
-    let service = Arc::new(AdminService::new(store, events, clock));
+    let service = Arc::new(AdminService::new(store, clock));
     let state = AppState::new(service, tokens, config.audience.clone());
     Ok(if standalone {
         router(state)

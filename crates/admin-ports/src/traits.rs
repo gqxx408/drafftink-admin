@@ -3,6 +3,8 @@
 
 use async_trait::async_trait;
 
+use drafftink_contracts::EventEnvelope;
+
 use crate::{
     AdminResult, AssetRecord, AttendanceQuery, AttendanceRecord, AuditEntry, GradeQuery,
     GradeRecord, OutboxEntry, ReviewApproval, TimetableEntry, TimetableQuery,
@@ -81,8 +83,44 @@ pub trait OutboxRepo: Send + Sync {
     ) -> AdminResult<()>;
 }
 
+/// 一次原子提交的业务动作。core 只描述意图，SQL 由存储层在单事务内执行。
+#[derive(Clone, Debug)]
+pub enum AtomicWrite {
+    TimetablePut(TimetableEntry),
+    AttendancePut(AttendanceRecord),
+    GradePut(GradeRecord),
+    AssetPut(AssetRecord),
+    ReviewPropose(ReviewApproval),
+    /// 携带预期的新状态，存储层用 WHERE state='proposed' 做乐观并发校验。
+    ReviewApprove {
+        school_id: String,
+        operation_id: String,
+        approver_id: String,
+        expected_after: ReviewApproval,
+    },
+    ReviewReject {
+        school_id: String,
+        operation_id: String,
+        rejecter_id: String,
+        expected_after: ReviewApproval,
+    },
+}
+
+/// 原子提交端口：业务写 + 审计追加 + outbox 事件在同一 SQLite 事务内完成。
+/// 任一步失败全部回滚，杜绝「业务已改但无审计 / 无事件」的中间态。
+#[async_trait]
+pub trait AtomicCommit: Send + Sync {
+    async fn commit(
+        &self,
+        write: AtomicWrite,
+        audit: &AuditEntry,
+        event: Option<&EventEnvelope>,
+    ) -> AdminResult<()>;
+}
+
 /// 行政域存储聚合。组装层提供唯一实现，core 通过它访问全部仓储。
 pub trait AdminStore: Send + Sync {
+    fn atomic(&self) -> &dyn AtomicCommit;
     fn timetables(&self) -> &dyn TimetableRepo;
     fn attendance(&self) -> &dyn AttendanceRepo;
     fn grades(&self) -> &dyn GradeRepo;

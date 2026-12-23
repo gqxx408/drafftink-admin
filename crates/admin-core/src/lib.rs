@@ -5,9 +5,8 @@ use std::sync::Arc;
 
 use admin_domain::{can, timetable_conflict, valid_score, Action};
 use admin_ports::{
-    AdminError, AdminResult, AdminStore, AssetRecord, AttendanceRecord, AuditEntry, Clock,
-    EventPublisher, GradeQuery, GradeRecord, ReviewApproval, ReviewState, TimetableEntry,
-    TimetableQuery,
+    AdminError, AdminResult, AdminStore, AssetRecord, AtomicWrite, AttendanceRecord, AuditEntry,
+    Clock, GradeQuery, GradeRecord, ReviewApproval, ReviewState, TimetableEntry, TimetableQuery,
 };
 use chrono::{TimeZone, Utc};
 use drafftink_contracts::{Actor, EventEnvelope, EventPayload, SCHEMA_VERSION};
@@ -16,36 +15,27 @@ use uuid::Uuid;
 
 pub struct AdminService {
     store: Arc<dyn AdminStore>,
-    events: Arc<dyn EventPublisher>,
     clock: Arc<dyn Clock>,
 }
 
 impl AdminService {
-    pub fn new(
-        store: Arc<dyn AdminStore>,
-        events: Arc<dyn EventPublisher>,
-        clock: Arc<dyn Clock>,
-    ) -> Self {
-        Self {
-            store,
-            events,
-            clock,
-        }
+    pub fn new(store: Arc<dyn AdminStore>, clock: Arc<dyn Clock>) -> Self {
+        Self { store, clock }
     }
 
-    /// 写审计。before/after 为变更前后的记录快照（JSON），用于回答"改成了什么"。
+    /// 构造审计条目（不落库，由 atomic().commit 与业务写同事务提交）。
     /// 快照序列化失败不阻断业务：审计元数据必须落，明细缺失也比丢审计好。
-    async fn audit(
+    fn audit_entry(
         &self,
         actor: &Actor,
         action: &str,
         target_id: &str,
         before: Option<&impl Serialize>,
         after: Option<&impl Serialize>,
-    ) -> AdminResult<()> {
+    ) -> AuditEntry {
         let before_json = before.and_then(|v| serde_json::to_string(v).ok());
         let after_json = after.and_then(|v| serde_json::to_string(v).ok());
-        let entry = AuditEntry {
+        AuditEntry {
             audit_id: Uuid::new_v4().to_string(),
             school_id: actor.scope.school_id.clone(),
             actor_id: actor.id.clone(),
@@ -54,8 +44,7 @@ impl AdminService {
             occurred_at: self.clock.now(),
             before_json,
             after_json,
-        };
-        self.store.audit().append(&entry).await
+        }
     }
 
     fn event(&self, actor: &Actor, payload: EventPayload) -> EventEnvelope {
@@ -122,16 +111,13 @@ impl AdminService {
             .iter()
             .find(|e| e.entry_id == entry.entry_id)
             .cloned();
-        self.store.timetables().put(&entry).await?;
-        self.audit(
+        let audit = self.audit_entry(
             actor,
             "timetable.put",
             &entry.entry_id,
             before.as_ref(),
             Some(&entry),
-        )
-        .await?;
-
+        );
         let envelope = self.event(
             actor,
             EventPayload::TimetableChanged {
@@ -143,7 +129,14 @@ impl AdminService {
         envelope
             .validate()
             .map_err(|_| AdminError::InvalidArgument)?;
-        self.events.publish(envelope).await?;
+        self.store
+            .atomic()
+            .commit(
+                AtomicWrite::TimetablePut(entry.clone()),
+                &audit,
+                Some(&envelope),
+            )
+            .await?;
         Ok(entry)
     }
 
@@ -184,15 +177,13 @@ impl AdminService {
             .await?;
         record.marked_by = actor.id.clone();
         record.marked_at = self.clock.now();
-        self.store.attendance().put(&record).await?;
-        self.audit(
+        let audit = self.audit_entry(
             actor,
             "attendance.mark",
             &record.record_id,
             before.as_ref(),
             Some(&record),
-        )
-        .await?;
+        );
         let envelope = self.event(
             actor,
             EventPayload::AttendanceMarked {
@@ -204,7 +195,14 @@ impl AdminService {
         envelope
             .validate()
             .map_err(|_| AdminError::InvalidArgument)?;
-        self.events.publish(envelope).await?;
+        self.store
+            .atomic()
+            .commit(
+                AtomicWrite::AttendancePut(record.clone()),
+                &audit,
+                Some(&envelope),
+            )
+            .await?;
         Ok(record)
     }
 
@@ -255,15 +253,13 @@ impl AdminService {
             .await?;
         record.entered_by = actor.id.clone();
         record.entered_at = self.clock.now();
-        self.store.grades().put(&record).await?;
-        self.audit(
+        let audit = self.audit_entry(
             actor,
             "grade.enter",
             &record.record_id,
             before.as_ref(),
             Some(&record),
-        )
-        .await?;
+        );
         // L3 成绩明细不进事件正文：事件只带稳定引用 ID。
         let envelope = self.event(
             actor,
@@ -277,7 +273,14 @@ impl AdminService {
         envelope
             .validate()
             .map_err(|_| AdminError::InvalidArgument)?;
-        self.events.publish(envelope).await?;
+        self.store
+            .atomic()
+            .commit(
+                AtomicWrite::GradePut(record.clone()),
+                &audit,
+                Some(&envelope),
+            )
+            .await?;
         Ok(record)
     }
 
@@ -330,15 +333,17 @@ impl AdminService {
             state: ReviewState::Proposed,
             created_at: self.clock.now(),
         };
-        self.store.reviews().propose(&review).await?;
-        self.audit(
+        let audit = self.audit_entry(
             actor,
             "grade.publish.propose",
             record_id,
             None::<&ReviewApproval>,
             Some(&review),
-        )
-        .await?;
+        );
+        self.store
+            .atomic()
+            .commit(AtomicWrite::ReviewPropose(review.clone()), &audit, None)
+            .await?;
         Ok(review)
     }
 
@@ -366,24 +371,28 @@ impl AdminService {
             .store
             .reviews()
             .get(&actor.scope.school_id, operation_id)
-            .await?;
-        let approved = self
-            .store
-            .reviews()
-            .approve(&actor.scope.school_id, operation_id, &actor.id)
-            .await?;
-        self.audit(
+            .await?
+            .ok_or(AdminError::NotFound)?;
+        if before_review.proposer_id == actor.id {
+            return Err(AdminError::Forbidden);
+        }
+        if before_review.state != ReviewState::Proposed || before_review.approver_id.is_some() {
+            return Err(AdminError::Conflict);
+        }
+        let mut approved = before_review.clone();
+        approved.approver_id = Some(actor.id.clone());
+        approved.state = ReviewState::Approved;
+        let audit = self.audit_entry(
             actor,
             "review.approve",
             operation_id,
-            before_review.as_ref(),
+            Some(&before_review),
             Some(&approved),
-        )
-        .await?;
+        );
 
         // 真正的状态跃迁发生在复核通过，不是"提出复核"时。
         // grade.published 只带稳定引用，分数/评语由订阅方按 record_id 同步拉取。
-        if approved.operation == "grade.publish" {
+        let envelope = if approved.operation == "grade.publish" {
             let record = self
                 .store
                 .grades()
@@ -403,8 +412,23 @@ impl AdminService {
             envelope
                 .validate()
                 .map_err(|_| AdminError::InvalidArgument)?;
-            self.events.publish(envelope).await?;
-        }
+            Some(envelope)
+        } else {
+            None
+        };
+        self.store
+            .atomic()
+            .commit(
+                AtomicWrite::ReviewApprove {
+                    school_id: approved.school_id.clone(),
+                    operation_id: operation_id.to_owned(),
+                    approver_id: actor.id.clone(),
+                    expected_after: approved.clone(),
+                },
+                &audit,
+                envelope.as_ref(),
+            )
+            .await?;
         Ok(approved)
     }
 
@@ -433,20 +457,36 @@ impl AdminService {
             .store
             .reviews()
             .get(&actor.scope.school_id, operation_id)
-            .await?;
-        let rejected = self
-            .store
-            .reviews()
-            .reject(&actor.scope.school_id, operation_id, &actor.id)
-            .await?;
-        self.audit(
+            .await?
+            .ok_or(AdminError::NotFound)?;
+        if before.proposer_id == actor.id {
+            return Err(AdminError::Forbidden);
+        }
+        if before.state != ReviewState::Proposed {
+            return Err(AdminError::Conflict);
+        }
+        let mut rejected = before.clone();
+        rejected.state = ReviewState::Rejected;
+        let audit = self.audit_entry(
             actor,
             "review.reject",
             operation_id,
-            before.as_ref(),
+            Some(&before),
             Some(&rejected),
-        )
-        .await?;
+        );
+        self.store
+            .atomic()
+            .commit(
+                AtomicWrite::ReviewReject {
+                    school_id: rejected.school_id.clone(),
+                    operation_id: operation_id.to_owned(),
+                    rejecter_id: actor.id.clone(),
+                    expected_after: rejected.clone(),
+                },
+                &audit,
+                None,
+            )
+            .await?;
         Ok(rejected)
     }
 
@@ -468,15 +508,17 @@ impl AdminService {
             .assets()
             .get(&record.school_id, &record.asset_id)
             .await?;
-        self.store.assets().put(&record).await?;
-        self.audit(
+        let audit = self.audit_entry(
             actor,
             "asset.put",
             &record.asset_id,
             before.as_ref(),
             Some(&record),
-        )
-        .await?;
+        );
+        self.store
+            .atomic()
+            .commit(AtomicWrite::AssetPut(record.clone()), &audit, None)
+            .await?;
         Ok(record)
     }
 
@@ -542,59 +584,6 @@ impl AdminService {
     }
 }
 
-/// 生产用事件发布器：把契约事件序列化后写入 outbox，进程重启不丢。
-/// 按 event_id 幂等：重复投递（如 outbox 重放）不会产生重复条目。
-pub struct OutboxEventPublisher {
-    store: Arc<dyn AdminStore>,
-}
-
-impl OutboxEventPublisher {
-    pub fn new(store: Arc<dyn AdminStore>) -> Self {
-        Self { store }
-    }
-}
-
-#[async_trait::async_trait]
-impl EventPublisher for OutboxEventPublisher {
-    async fn publish(&self, event: EventEnvelope) -> AdminResult<()> {
-        event.validate().map_err(|_| AdminError::InvalidArgument)?;
-        let payload_json = serde_json::to_string(&event).map_err(|_| AdminError::Internal)?;
-        let entry = admin_ports::OutboxEntry {
-            event_id: event.event_id.clone(),
-            school_id: event.payload.school_id().to_owned(),
-            topic: event.topic().to_owned(),
-            schema_version: event.schema_version,
-            occurred_at: event.occurred_at,
-            actor_id: event.actor.id.clone(),
-            payload_json,
-            delivered_at: None,
-        };
-        let _ = self.store.outbox().append(&entry).await?;
-        Ok(())
-    }
-}
-
-/// 测试用事件发布器：记录事件数，不落库。
-#[derive(Default)]
-pub struct RecordingEvents {
-    count: std::sync::atomic::AtomicUsize,
-}
-
-impl RecordingEvents {
-    pub fn count(&self) -> usize {
-        self.count.load(std::sync::atomic::Ordering::SeqCst)
-    }
-}
-
-#[async_trait::async_trait]
-impl EventPublisher for RecordingEvents {
-    async fn publish(&self, event: EventEnvelope) -> AdminResult<()> {
-        event.validate().map_err(|_| AdminError::InvalidArgument)?;
-        self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(())
-    }
-}
-
 pub fn fixed_clock() -> Arc<dyn Clock> {
     struct Fixed;
     impl Clock for Fixed {
@@ -614,8 +603,7 @@ mod tests {
     #[tokio::test]
     async fn timetable_publish_emits_event_and_is_conflict_free() {
         let store = Arc::new(admin_storage::SqliteStore::open(":memory:").unwrap());
-        let events = Arc::new(RecordingEvents::default());
-        let svc = AdminService::new(store, events.clone(), fixed_clock());
+        let svc = AdminService::new(store, fixed_clock());
         let admin = Actor::new(
             "admin-1",
             ActorRole::SchoolAdmin,
@@ -634,13 +622,14 @@ mod tests {
         };
         let saved = svc.put_timetable(&admin, entry).await.unwrap();
         assert_eq!(saved.version, 1);
-        assert_eq!(events.count(), 1);
+        let logs = svc.audit_log(&admin).await.unwrap();
+        assert_eq!(logs.len(), 1);
     }
 
     #[tokio::test]
     async fn wrong_role_cannot_enter_grade() {
         let store = Arc::new(admin_storage::SqliteStore::open(":memory:").unwrap());
-        let svc = AdminService::new(store, Arc::new(RecordingEvents::default()), fixed_clock());
+        let svc = AdminService::new(store, fixed_clock());
         let student = Actor::new(
             "stu-1",
             ActorRole::Student,
@@ -679,13 +668,12 @@ mod tests {
         let store: Arc<dyn AdminStore> =
             Arc::new(admin_storage::SqliteStore::open(":memory:").unwrap());
         let clock = fixed_clock();
-        let events = Arc::new(OutboxEventPublisher::new(Arc::clone(&store)));
         let admin = Actor::new(
             "admin-1",
             ActorRole::SchoolAdmin,
             drafftink_contracts::Scope::new("school-1"),
         );
-        let svc = AdminService::new(Arc::clone(&store), events, clock);
+        let svc = AdminService::new(Arc::clone(&store), clock);
 
         let entry = TimetableEntry {
             entry_id: String::new(),
@@ -728,8 +716,7 @@ mod tests {
     async fn two_person_review_rejects_self_approval_and_duplicate_approval() {
         let store: Arc<dyn AdminStore> =
             Arc::new(admin_storage::SqliteStore::open(":memory:").unwrap());
-        let events = Arc::new(OutboxEventPublisher::new(Arc::clone(&store)));
-        let svc = AdminService::new(Arc::clone(&store), events, fixed_clock());
+        let svc = AdminService::new(Arc::clone(&store), fixed_clock());
         let proposer = Actor::new(
             "dean-1",
             ActorRole::Dean,
@@ -812,11 +799,7 @@ mod tests {
     async fn review_can_be_rejected_and_reproposed() {
         let store: Arc<dyn AdminStore> =
             Arc::new(admin_storage::SqliteStore::open(":memory:").unwrap());
-        let svc = AdminService::new(
-            Arc::clone(&store),
-            Arc::new(RecordingEvents::default()),
-            fixed_clock(),
-        );
+        let svc = AdminService::new(Arc::clone(&store), fixed_clock());
         let proposer = Actor::new(
             "dean-1",
             ActorRole::Dean,
@@ -876,11 +859,7 @@ mod tests {
     async fn publish_grade_rejects_unknown_or_cross_school_target() {
         let store: Arc<dyn AdminStore> =
             Arc::new(admin_storage::SqliteStore::open(":memory:").unwrap());
-        let svc = AdminService::new(
-            Arc::clone(&store),
-            Arc::new(RecordingEvents::default()),
-            fixed_clock(),
-        );
+        let svc = AdminService::new(Arc::clone(&store), fixed_clock());
         let dean1 = Actor::new(
             "dean-1",
             ActorRole::Dean,
@@ -896,11 +875,7 @@ mod tests {
     async fn audit_records_before_and_after_snapshot_on_grade_update() {
         let store: Arc<dyn AdminStore> =
             Arc::new(admin_storage::SqliteStore::open(":memory:").unwrap());
-        let svc = AdminService::new(
-            Arc::clone(&store),
-            Arc::new(RecordingEvents::default()),
-            fixed_clock(),
-        );
+        let svc = AdminService::new(Arc::clone(&store), fixed_clock());
         let mut teacher_scope = drafftink_contracts::Scope::new("school-1");
         teacher_scope.class_ids.push("class-1".into());
         teacher_scope.subject_ids.push("math".into());
@@ -947,8 +922,7 @@ mod tests {
         let store: Arc<dyn AdminStore> =
             Arc::new(admin_storage::SqliteStore::open(":memory:").unwrap());
         let clock = fixed_clock();
-        let events = Arc::new(OutboxEventPublisher::new(Arc::clone(&store)));
-        let svc = AdminService::new(Arc::clone(&store), events, clock);
+        let svc = AdminService::new(Arc::clone(&store), clock);
         let admin1 = Actor::new(
             "admin-1",
             ActorRole::SchoolAdmin,

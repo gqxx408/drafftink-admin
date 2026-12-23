@@ -69,6 +69,7 @@ dependencies = [
  "drafftink-contracts",
  "rusqlite",
  "serde_json",
+ "tokio",
  "tracing",
  "uuid",
 ]
