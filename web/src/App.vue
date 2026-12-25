@@ -1,44 +1,77 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
-import { api, clearToken, getToken, setToken, type AuditEntry } from './api'
+import { onMounted, ref } from 'vue'
+import { api, ApiError, type AuditEntry } from './api'
 import TimetableView from './views/TimetableView.vue'
 import AttendanceView from './views/AttendanceView.vue'
 import GradeView from './views/GradeView.vue'
 import AssetView from './views/AssetView.vue'
 
-const token = ref(getToken())
+const loggedIn = ref(false)
+const username = ref('')
+const actorId = ref('')
 const tab = ref<'timetable' | 'attendance' | 'grade' | 'asset' | 'audit'>('timetable')
-const loginInput = ref('')
+const loginUser = ref('')
+const loginPass = ref('')
+const busy = ref(false)
 const error = ref('')
+const loginUnavailable = ref(false)
 const audit = ref<AuditEntry[]>([])
 
-const loggedIn = computed(() => token.value.length > 0)
-
-function login() {
-  if (!loginInput.value.trim()) {
-    error.value = '请粘贴 drafftink-id 签发的 admin audience token'
+async function login() {
+  if (!loginUser.value.trim() || !loginPass.value) {
+    error.value = '请输入用户名和密码'
     return
   }
-  setToken(loginInput.value.trim())
-  token.value = getToken()
+  busy.value = true
   error.value = ''
+  try {
+    const result = await api.login(loginUser.value.trim(), loginPass.value)
+    username.value = result.username
+    loggedIn.value = true
+    loginPass.value = ''
+    await loadAudit()
+  } catch (e) {
+    error.value = e instanceof ApiError && e.status === 401
+      ? '用户名或密码错误'
+      : (e as Error).message
+  } finally {
+    busy.value = false
+  }
 }
 
-function logout() {
-  clearToken()
-  token.value = ''
+async function logout() {
+  await api.logout()
+  loggedIn.value = false
+  username.value = ''
+  actorId.value = ''
+  audit.value = []
+  loginPass.value = ''
 }
 
 async function loadAudit() {
   try {
     audit.value = await api.audit()
   } catch (e) {
+    if (e instanceof ApiError && e.status === 401) {
+      loggedIn.value = false
+    }
     error.value = (e as Error).message
   }
 }
 
-onMounted(() => {
-  if (loggedIn.value) loadAudit()
+onMounted(async () => {
+  try {
+    const s = await api.session()
+    actorId.value = s.actorId
+    username.value = s.actorId
+    loggedIn.value = true
+    await loadAudit()
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 404) {
+      loginUnavailable.value = true
+      error.value = '未配置 ID_BASE_URL，网页登录不可用；请配置后重启服务'
+    }
+  }
 })
 </script>
 
@@ -47,16 +80,19 @@ onMounted(() => {
     <header>
       <h1>drafftink 行政控制面板</h1>
       <div v-if="loggedIn" class="user">
-        <span>已登录</span>
+        <span>已登录：{{ username }}</span>
         <button type="button" @click="logout">退出</button>
       </div>
     </header>
 
     <div v-if="!loggedIn" class="login">
       <h2>登录</h2>
-      <p>本面板不保存密码。请从 drafftink-id 获取 <code>aud=admin</code> 的短 token 后粘贴至此。</p>
-      <textarea v-model="loginInput" rows="4" placeholder="eyJ..."></textarea>
-      <button type="button" @click="login">进入</button>
+      <p v-if="!loginUnavailable">使用 drafftink-id 账号登录，身份由统一身份服务校验。</p>
+      <template v-if="!loginUnavailable">
+        <label>用户名 <input v-model="loginUser" type="text" autocomplete="username" /></label>
+        <label>密码 <input v-model="loginPass" type="password" autocomplete="current-password" /></label>
+        <button type="button" :disabled="busy" @click="login">{{ busy ? '登录中…' : '进入' }}</button>
+      </template>
       <p v-if="error" class="error">{{ error }}</p>
     </div>
 

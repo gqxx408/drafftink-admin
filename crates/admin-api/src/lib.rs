@@ -2,7 +2,11 @@
 //! 身份复用 drafftink-id 的 TokenService（同机读取 KeyRing），aud 固定 admin。
 //! 网页端只调本 API；所有业务规则在 domain/core，本层只做参数解析与错误映射。
 
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use admin_core::AdminService;
 use admin_ports::{
@@ -20,26 +24,59 @@ use axum::{
 };
 use drafftink_contracts::Actor;
 use drafftink_id::{KeyRing, TokenService};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 pub mod config;
 
 pub use config::Config;
+
+/// 登录限流：单 IP 60 秒内最多 10 次，防暴力破解。
+const LOGIN_WINDOW: Duration = Duration::from_secs(60);
+const LOGIN_MAX_ATTEMPTS: usize = 10;
+const COOKIE_NAME: &str = "drafftink_admin_token";
 
 #[derive(Clone)]
 pub struct AppState {
     pub service: Arc<AdminService>,
     pub tokens: Arc<TokenService>,
     pub audience: String,
+    pub id_base_url: Option<String>,
+    pub http: reqwest::Client,
+    pub login_attempts: Arc<Mutex<HashMap<String, (Instant, usize)>>>,
 }
 
 impl AppState {
-    pub fn new(service: Arc<AdminService>, tokens: Arc<TokenService>, audience: String) -> Self {
+    pub fn new(
+        service: Arc<AdminService>,
+        tokens: Arc<TokenService>,
+        audience: String,
+        id_base_url: Option<String>,
+    ) -> Self {
         Self {
             service,
             tokens,
             audience,
+            id_base_url,
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
+            login_attempts: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    fn allow_login(&self, ip: &str) -> bool {
+        let now = Instant::now();
+        let mut map = self
+            .login_attempts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(ip.to_owned()).or_insert((now, 0));
+        if now.duration_since(entry.0) > LOGIN_WINDOW {
+            *entry = (now, 0);
+        }
+        entry.1 += 1;
+        entry.1 <= LOGIN_MAX_ATTEMPTS
     }
 }
 
@@ -55,12 +92,44 @@ fn bearer(headers: &HeaderMap) -> AdminResult<String> {
         .ok_or(AdminError::Unauthorized)
 }
 
+fn cookie_token(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(header::COOKIE)?
+        .to_str()
+        .ok()?
+        .split(';')
+        .find_map(|part| {
+            let (k, v) = part.trim().split_once('=')?;
+            (k == COOKIE_NAME).then(|| v.to_owned())
+        })
+        .filter(|s| !s.is_empty())
+}
+
+/// 优先读 HttpOnly cookie（网页登录），其次 Bearer（API / 网关内部调用）。
 fn actor(headers: &HeaderMap, state: &AppState) -> AdminResult<Actor> {
-    let token = bearer(headers)?;
+    let token = cookie_token(headers)
+        .or_else(|| bearer(headers).ok())
+        .ok_or(AdminError::Unauthorized)?;
     state
         .tokens
         .verify_access(&token, &state.audience)
         .map_err(|_| AdminError::Unauthorized)
+}
+
+/// cookie 会自动随请求携带，所以对写操作校验浏览器 Origin 与 Host 一致，防 CSRF。
+/// 无 Origin 头的请求（非浏览器客户端 / 网关内部）放行，仍由 Bearer 鉴权保护。
+fn csrf_ok(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+        return true;
+    };
+    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    origin
+        .split("://")
+        .nth(1)
+        .map(|rest| rest == host)
+        .unwrap_or(false)
 }
 
 /// 稳定错误码 → HTTP 状态。消息只给人看，程序按 code 分支。
@@ -312,6 +381,127 @@ async fn mark_delivered(
     ))
 }
 
+/// 写操作必须通过 Origin 校验，防 cookie 自动携带引发的 CSRF。
+async fn csrf_guard(
+    headers: HeaderMap,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let is_write = matches!(
+        request.method(),
+        &axum::http::Method::POST
+            | &axum::http::Method::PUT
+            | &axum::http::Method::PATCH
+            | &axum::http::Method::DELETE
+    );
+    if is_write && !csrf_ok(&headers) {
+        return ApiError(AdminError::Forbidden).into_response();
+    }
+    next.run(request).await
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LoginRequest {
+    username: String,
+    password: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LoginResponse {
+    username: String,
+    expires_in: i64,
+}
+
+/// 代理 drafftink-id 签发 admin audience token，以 HttpOnly cookie 返回。
+/// 身份主权仍在 id：admin 不碰密码哈希、不碰私钥，只把登录请求转交身份服务。
+async fn login(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<LoginRequest>,
+) -> Result<Response, ApiError> {
+    let base = state
+        .id_base_url
+        .as_deref()
+        .ok_or(ApiError(AdminError::Unauthorized))?;
+    let ip = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .unwrap_or("local");
+    if !state.allow_login(ip) {
+        return Err(ApiError(AdminError::Forbidden));
+    }
+    if req.username.trim().is_empty() || req.password.is_empty() {
+        return Err(ApiError(AdminError::InvalidArgument));
+    }
+
+    let upstream = state
+        .http
+        .post(format!("{base}/api/id/token"))
+        .json(&serde_json::json!({
+            "username": req.username.trim(),
+            "password": req.password,
+            "audience": state.audience,
+        }))
+        .send()
+        .await
+        .map_err(|_| ApiError(AdminError::Internal))?;
+    if !upstream.status().is_success() {
+        return Err(ApiError(AdminError::Unauthorized));
+    }
+    let body: serde_json::Value = upstream
+        .json()
+        .await
+        .map_err(|_| ApiError(AdminError::Internal))?;
+    let token = body
+        .get("accessToken")
+        .and_then(|v| v.as_str())
+        .ok_or(ApiError(AdminError::Internal))?;
+    let expires_in = body
+        .get("expiresIn")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(900);
+    // 只把验签通过的 token 写进 cookie；验证失败直接 401。
+    state
+        .tokens
+        .verify_access(token, &state.audience)
+        .map_err(|_| ApiError(AdminError::Unauthorized))?;
+
+    let secure = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v == "https")
+        .unwrap_or(false);
+    let cookie = format!(
+        "{COOKIE_NAME}={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={expires_in}{}",
+        if secure { "; Secure" } else { "" }
+    );
+    Ok((
+        [(header::SET_COOKIE, cookie)],
+        Json(LoginResponse {
+            username: req.username.trim().to_owned(),
+            expires_in,
+        }),
+    )
+        .into_response())
+}
+
+async fn logout() -> Response {
+    let cookie = format!("{COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0");
+    ([(header::SET_COOKIE, cookie)], StatusCode::NO_CONTENT).into_response()
+}
+
+/// 供网页刷新后探测 cookie 登录态，同时返回当前操作人。
+async fn session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<serde_json::Value>> {
+    let actor = actor(&headers, &state)?;
+    Ok(Json(serde_json::json!({ "actorId": actor.id })))
+}
+
 /// 构造路由。静态网页挂载在 `/`，API 在 `/api/admin/*`。
 /// 网关聚合用：不注册 `/health` / 静态 fallback，由网关统一提供。
 pub fn build_router_for_gateway(config: &Config) -> Result<Router, String> {
@@ -335,7 +525,12 @@ fn build_router_inner(config: &Config, standalone: bool) -> Result<Router, Strin
     ));
     let clock: Arc<SystemClock> = Arc::new(SystemClock);
     let service = Arc::new(AdminService::new(store, clock));
-    let state = AppState::new(service, tokens, config.audience.clone());
+    let state = AppState::new(
+        service,
+        tokens,
+        config.audience.clone(),
+        config.id_base_url.clone(),
+    );
     Ok(if standalone {
         router(state)
     } else {
@@ -371,6 +566,12 @@ fn router_inner(state: AppState, include_health_and_static: bool) -> Router {
         .route("/api/admin/audit", get(audit_log))
         .route("/api/admin/outbox", get(list_outbox))
         .route("/api/admin/outbox/deliver", post(mark_delivered));
+    if state.id_base_url.is_some() {
+        r = r
+            .route("/api/admin/login", post(login))
+            .route("/api/admin/logout", post(logout))
+            .route("/api/admin/session", get(session));
+    }
     if include_health_and_static {
         r = r
             .route("/health", get(health))
@@ -379,7 +580,8 @@ fn router_inner(state: AppState, include_health_and_static: bool) -> Router {
                 "/../../web/dist"
             )));
     }
-    r.with_state(state)
+    r.layer(axum::middleware::from_fn(csrf_guard))
+        .with_state(state)
 }
 
 #[cfg(test)]
@@ -394,5 +596,37 @@ mod tests {
             StatusCode::UNAUTHORIZED
         );
         assert_eq!(status_for(AdminError::Conflict), StatusCode::CONFLICT);
+    }
+
+    #[test]
+    fn cookie_token_parses_named_cookie_only() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            "other=abc; drafftink_admin_token=eyJ.payload; x=1"
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(cookie_token(&headers).as_deref(), Some("eyJ.payload"));
+
+        let mut empty = HeaderMap::new();
+        empty.insert(header::COOKIE, "other=abc".parse().unwrap());
+        assert_eq!(cookie_token(&empty), None);
+    }
+
+    #[test]
+    fn csrf_rejects_foreign_origin_on_write() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "127.0.0.1:8082".parse().unwrap());
+        headers.insert(header::ORIGIN, "https://evil.example".parse().unwrap());
+        assert!(!csrf_ok(&headers));
+
+        headers.insert(header::ORIGIN, "http://127.0.0.1:8082".parse().unwrap());
+        assert!(csrf_ok(&headers));
+
+        // 无 Origin 的非浏览器客户端放行（仍由 Bearer 鉴权保护）
+        let mut no_origin = HeaderMap::new();
+        no_origin.insert(header::HOST, "127.0.0.1:8082".parse().unwrap());
+        assert!(csrf_ok(&no_origin));
     }
 }

@@ -28,7 +28,7 @@
 | `admin-domain` | 纯规则：RBAC+ABAC `can()`、课表冲突、成绩范围、L3 字段识别 |
 | `admin-core` | 编排：四模块写操作、审计、事件、双人复核；零具体 I/O |
 | `admin-storage` | SQLite 适配器：6 仓储、独立库、所有 SQL 带 `school_id`、审计触发器 |
-| `admin-api` | axum 路由 + 静态网页托管 + Bearer 验签 + 错误码映射 |
+| `admin-api` | axum 路由 + 静态网页托管 + 登录代理（HttpOnly cookie）+ Bearer 验签 + 错误码映射 |
 
 ## 启动
 
@@ -36,12 +36,13 @@
 # 需要 drafftink-id 的密钥目录已初始化，且其 ID_ALLOWED_AUDIENCES 含 admin
 export ID_KEY_DIR='../drafftink-id/drafftink-id-keys'
 export ID_ISSUER='drafftink-id'
+export ID_BASE_URL='http://127.0.0.1:8080'   # 启用网页用户名/密码登录代理
 export ADMIN_DB_PATH='drafftink-admin.sqlite3'
 export ADMIN_BIND='127.0.0.1:8082'
 cargo run --release -p admin-api
 ```
 
-浏览器打开 `http://127.0.0.1:8082/`。网页端不存密码，只把 `aud=admin` 的短 token 存在 localStorage；过期后重新粘贴即可。
+浏览器打开 `http://127.0.0.1:8082/`，用 drafftink-id 账号登录。登录由 admin 后端固定 `audience=admin` 代理 `POST {ID_BASE_URL}/api/id/token`，签发的 token 以 `HttpOnly; SameSite=Lax` cookie 下发，浏览器脚本不接触 token 明文；写操作校验 `Origin` 与 `Host` 一致防 CSRF，登录按 IP 限流（60 秒 10 次）。未配置 `ID_BASE_URL` 时登录路由不启用，仅保留 `Authorization: Bearer` 供 API / 网关内部调用。
 
 开发模式（前端热更新，API 代理到 8082）：
 
@@ -55,6 +56,9 @@ cd web && npm install && npm run dev     # http://127.0.0.1:5273
 |---|---|---|
 | GET | `/health` | 健康检查 |
 | GET | `/.well-known/admin.json` | 发现：issuer / audience / RS256 / modules |
+| POST | `/api/admin/login` | 用户名/密码登录（需 `ID_BASE_URL`，代理 id 签发后下发 HttpOnly cookie） |
+| POST | `/api/admin/logout` | 清除登录 cookie |
+| GET | `/api/admin/session` | 探测当前登录态与操作人 |
 | GET/POST | `/api/admin/timetable` | 课表列表（按学校/班级）/ 写入（冲突检测 + 发事件） |
 | GET/POST | `/api/admin/attendance` | 考勤列表 / 登记（发 `attendance.marked`） |
 | GET/POST | `/api/admin/grades` | 成绩列表 / 录入（L3，发 `grade.updated`） |

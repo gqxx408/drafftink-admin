@@ -1,18 +1,4 @@
-/** 行政域 API 客户端。Bearer token 由登录页写入 localStorage；401 统一抛错由 UI 提示。 */
-
-export const TOKEN_KEY = 'drafftink-admin-token'
-
-export function getToken(): string {
-  return localStorage.getItem(TOKEN_KEY) ?? ''
-}
-
-export function setToken(token: string): void {
-  localStorage.setItem(TOKEN_KEY, token)
-}
-
-export function clearToken(): void {
-  localStorage.removeItem(TOKEN_KEY)
-}
+/** 行政域 API 客户端。登录态由 HttpOnly cookie 维持，浏览器脚本不接触 token。 */
 
 export class ApiError extends Error {
   constructor(
@@ -25,11 +11,13 @@ export class ApiError extends Error {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const token = getToken()
   const headers = new Headers(init?.headers)
-  if (token) headers.set('Authorization', `Bearer ${token}`)
   if (init?.body) headers.set('Content-Type', 'application/json')
-  const response = await fetch(`/api/admin${path}`, { ...init, headers })
+  const response = await fetch(`/api/admin${path}`, {
+    ...init,
+    headers,
+    credentials: 'include',
+  })
   if (!response.ok) {
     let code = 'E_ADMIN_INTERNAL'
     let message = `请求失败（${response.status}）`
@@ -116,6 +104,14 @@ export interface ReviewApproval {
 }
 
 export const api = {
+  login: (username: string, password: string) =>
+    request<{ username: string; expiresIn: number }>('/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    }),
+  logout: () =>
+    fetch('/api/admin/logout', { method: 'POST', credentials: 'include' }),
+  session: () => request<{ actorId: string }>('/session'),
   timetable: {
     list: (schoolId: string, classId?: string) =>
       request<TimetableEntry[]>(`/timetable?schoolId=${encodeURIComponent(schoolId)}${classId ? `&classId=${encodeURIComponent(classId)}` : ''}`),

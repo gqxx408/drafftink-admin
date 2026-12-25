@@ -9,6 +9,9 @@ pub struct Config {
     pub key_dir: PathBuf,
     pub issuer: String,
     pub audience: String,
+    /// 身份服务地址；配置后启用网页用户名/密码登录代理。
+    /// 未配置时仅支持 Bearer token（向后兼容独立部署）。
+    pub id_base_url: Option<String>,
 }
 
 impl Config {
@@ -23,6 +26,10 @@ impl Config {
                 .unwrap_or_else(|_| PathBuf::from("drafftink-id-keys")),
             issuer: env::var("ID_ISSUER").unwrap_or_else(|_| "drafftink-id".into()),
             audience: "admin".to_owned(),
+            id_base_url: env::var("ID_BASE_URL")
+                .ok()
+                .map(|s| s.trim_end_matches('/').to_owned())
+                .filter(|s| !s.is_empty()),
         })
     }
 }
